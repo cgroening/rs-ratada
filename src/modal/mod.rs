@@ -10,7 +10,9 @@
 //! about to be affected rather than one plain sentence; its body scrolls when
 //! it does not fit, and [`confirm_styled_views`] adds a second view of the
 //! body that `←`/`→` switch to, plus an optional [`ToggleView`] that its own
-//! key shows and hides. A choice between a few answers shown side by side
+//! key shows and hides. [`message_styled_views`] is the same dialog without
+//! a question, for information that needs two views and scrolling; `Enter`
+//! or `Esc` closes it. A choice between a few answers shown side by side
 //! as buttons goes through [`choose`].
 //!
 //! Every modal takes a [`crate::theme::Skin`], whose palette drives the colors.
@@ -43,8 +45,8 @@ pub use render::{MAX_HINT_ROWS, hint_block, hint_block_height, hints_width};
 pub use save_changes::{SaveChoice, ask_save};
 pub use select_with::{SelectItem, SelectOptions, select_with};
 pub use styled::{
-    StyledQuestion, StyledViews, ToggleView, confirm_styled,
-    confirm_styled_views,
+    StyledMessage, StyledQuestion, StyledViews, ToggleView, confirm_styled,
+    confirm_styled_views, message_styled_views,
 };
 pub use text_input::{input, input_wide};
 

@@ -1,7 +1,8 @@
 //! The yes/no dialog whose frame title and body the caller styles. The body
 //! scrolls when it is taller than the screen allows, a second view of it can
 //! be switched to with `←`/`→`, and a further view can be toggled with a key
-//! of the caller's choice.
+//! of the caller's choice. The same dialog without a question informs only:
+//! `Enter` or `Esc` closes it.
 
 use std::{cell::Cell, io};
 
@@ -31,6 +32,9 @@ const SCROLL_HINT: (&str, &str) = ("\u{2191}\u{2193}", "scroll");
 
 /// The hint shown when the body has a second view.
 const VIEW_HINT: (&str, &str) = ("\u{2190}\u{2192}", "view");
+
+/// The hint of a dialog that informs only.
+const CLOSE_HINT: (&str, &str) = ("Enter/Esc", "close");
 
 /// Builds a body for the given body width, in columns.
 type BodyFn<'a> = &'a dyn Fn(u16) -> Vec<Line<'static>>;
@@ -76,6 +80,18 @@ pub struct ToggleView<'a> {
     pub lines: &'a dyn Fn(u16) -> Vec<Line<'static>>,
 }
 
+/// An informational dialog with a caller-styled body in two views, the
+/// counterpart of [`StyledViews`] without a question (a summary and the
+/// changes behind it, say).
+pub struct StyledMessage<'a> {
+    /// The frame title.
+    pub title: &'a str,
+    /// The view the dialog opens with, built like [`StyledQuestion::lines`].
+    pub lines: &'a dyn Fn(u16) -> Vec<Line<'static>>,
+    /// The other view, switched to with `←`/`→`.
+    pub alternate: &'a dyn Fn(u16) -> Vec<Line<'static>>,
+}
+
 /// Asks a yes/no question with a caller-styled body under its own title.
 ///
 /// The keys are those of [`confirm_default`](super::confirm_default): `y`
@@ -93,6 +109,7 @@ pub fn confirm_styled(
         question,
         alternate: None,
         toggle: None,
+        answers: Answers::YesNo,
     };
     run(tui, skin, &dialog, render_bg)
 }
@@ -111,8 +128,51 @@ pub fn confirm_styled_views(
         question: &views.question,
         alternate: Some(views.alternate),
         toggle: views.toggle.as_ref(),
+        answers: Answers::YesNo,
     };
     run(tui, skin, &dialog, render_bg)
+}
+
+/// Shows `message` until `Enter` or `Esc` closes it. Like
+/// [`confirm_styled_views`] the box is sized for the larger view, `←`/`→`
+/// switch the views and a body taller than the screen scrolls with
+/// `↑`/`↓`, `PgUp`/`PgDn` and `Home`/`End`.
+///
+/// # Errors
+///
+/// Returns an I/O error when drawing or reading input fails.
+pub fn message_styled_views(
+    tui: &mut Tui,
+    skin: &Skin,
+    message: &StyledMessage<'_>,
+    render_bg: impl Fn(&mut Frame),
+) -> io::Result<ModalSignal<()>> {
+    let question = StyledQuestion {
+        title: message.title,
+        lines: message.lines,
+        default_yes: true,
+    };
+    let dialog = Dialog {
+        question: &question,
+        alternate: Some(message.alternate),
+        toggle: None,
+        answers: Answers::Close,
+    };
+    Ok(match run(tui, skin, &dialog, render_bg)? {
+        ModalSignal::Value(_) | ModalSignal::Cancelled => {
+            ModalSignal::Value(())
+        }
+        ModalSignal::Quit => ModalSignal::Quit,
+    })
+}
+
+/// What the keys of a styled dialog answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Answers {
+    /// A yes/no question: `y`, `n`, `Esc` and `Enter` (its default).
+    YesNo,
+    /// Information only: `Enter` and `Esc` close.
+    Close,
 }
 
 /// What a styled dialog shows: the question and, optionally, a second view.
@@ -123,6 +183,8 @@ pub(super) struct Dialog<'q, 'a> {
     pub alternate: Option<BodyFn<'a>>,
     /// The view its key toggles, if the body has one.
     pub toggle: Option<&'q ToggleView<'a>>,
+    /// Whether it asks or only informs.
+    pub answers: Answers,
 }
 
 /// The scroll position and the shown view of an open styled dialog.
@@ -179,7 +241,10 @@ impl Dialog<'_, '_> {
         state: &DialogState,
         is_overflowing: bool,
     ) -> Vec<(&'static str, &'static str)> {
-        let mut hints = answer_hints(self.question.default_yes).to_vec();
+        let mut hints = match self.answers {
+            Answers::YesNo => answer_hints(self.question.default_yes).to_vec(),
+            Answers::Close => vec![CLOSE_HINT],
+        };
         if is_overflowing {
             hints.push(SCROLL_HINT);
         }
@@ -336,10 +401,23 @@ pub(super) fn dialog_key(
             state.is_toggled = !state.is_toggled;
             0
         }
-        _ => return confirm_key(key, dialog.question.default_yes),
+        _ => {
+            return match dialog.answers {
+                Answers::YesNo => confirm_key(key, dialog.question.default_yes),
+                Answers::Close => close_key(key),
+            };
+        }
     };
     state.offset = offset;
     PopupFlow::Continue
+}
+
+/// Whether `key` closes a dialog that informs only: `Enter` and `Esc` do.
+fn close_key(key: KeyEvent) -> PopupFlow<bool> {
+    match key.code {
+        KeyCode::Enter | KeyCode::Esc => PopupFlow::Done(true),
+        _ => PopupFlow::Continue,
+    }
 }
 
 /// The columns the body of a `box_width` wide confirm box may fill. Sizing

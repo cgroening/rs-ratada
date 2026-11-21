@@ -8,6 +8,7 @@ fn single<'q, 'a>(question: &'q StyledQuestion<'a>) -> Dialog<'q, 'a> {
         question,
         alternate: None,
         toggle: None,
+        answers: Answers::YesNo,
     }
 }
 
@@ -217,6 +218,7 @@ fn the_second_view_is_drawn_in_a_box_sized_for_both() {
         question: &question,
         alternate: Some(&compact_row),
         toggle: None,
+        answers: Answers::YesNo,
     };
     let first = rendered_dialog(&dialog, &DialogState::default(), SCREEN);
     let mut alternate = DialogState::default();
@@ -284,6 +286,7 @@ fn the_toggled_view_shows_over_both_others_without_the_view_hint() {
         question: &question,
         alternate: Some(&compact_row),
         toggle: Some(&toggle),
+        answers: Answers::YesNo,
     };
     let closed = rendered_dialog(&dialog, &DialogState::default(), SCREEN);
     assert!(closed.iter().any(|row| row.contains("view")));
@@ -310,6 +313,7 @@ fn the_toggle_key_shows_and_hides_its_view_and_blocks_the_arrows() {
         question: &question,
         alternate: Some(&compact_row),
         toggle: Some(&toggle),
+        answers: Answers::YesNo,
     };
     let mut state = DialogState::default();
     assert!(matches!(
@@ -346,4 +350,54 @@ fn a_toggled_view_still_answers_the_question() {
         .expect("the scripted modal runs");
     clear_scripted_input();
     assert!(matches!(answer, ModalSignal::Value(true)));
+}
+
+/// The dialog of `question` that informs only, with `compact_row` as its
+/// second view.
+fn informing<'q, 'a>(question: &'q StyledQuestion<'a>) -> Dialog<'q, 'a> {
+    Dialog {
+        question,
+        alternate: Some(&compact_row),
+        toggle: None,
+        answers: Answers::Close,
+    }
+}
+
+#[test]
+fn a_message_offers_close_instead_of_answers() {
+    let question = StyledQuestion {
+        title: " Changed ",
+        lines: &two_rows,
+        default_yes: true,
+    };
+    let rows =
+        rendered_dialog(&informing(&question), &DialogState::default(), SCREEN);
+    assert!(
+        rows.iter().any(|row| row.contains("Enter/Esc")),
+        "{rows:#?}"
+    );
+    assert!(rows.iter().any(|row| row.contains("close")), "{rows:#?}");
+    assert!(!rows.iter().any(|row| row.contains("Enter/y")), "{rows:#?}");
+}
+
+#[test]
+fn a_message_closes_on_enter_and_esc_and_ignores_y_and_n() {
+    let question = StyledQuestion {
+        title: " Changed ",
+        lines: &numbered_rows,
+        default_yes: true,
+    };
+    let dialog = informing(&question);
+    let mut state = DialogState::default();
+    for code in [KeyCode::Char('y'), KeyCode::Char('n')] {
+        let flow = dialog_key(&dialog, &mut state, key(code));
+        assert!(matches!(flow, PopupFlow::Continue), "{code:?}");
+    }
+    let flow = dialog_key(&dialog, &mut state, key(KeyCode::Right));
+    assert!(matches!(flow, PopupFlow::Continue));
+    assert!(state.is_alternate, "the arrows still switch the view");
+    for code in [KeyCode::Enter, KeyCode::Esc] {
+        let flow = dialog_key(&dialog, &mut state, key(code));
+        assert!(matches!(flow, PopupFlow::Done(_)), "{code:?}");
+    }
 }

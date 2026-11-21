@@ -16,9 +16,9 @@ use super::{
         render_picker, text_extent,
     },
     styled::{
-        Dialog, DialogState, Drawn, StyledQuestion, StyledViews, ToggleView,
-        confirm_styled, confirm_styled_views, dialog_area, dialog_key,
-        render_dialog,
+        Answers, Dialog, DialogState, Drawn, StyledQuestion, StyledViews,
+        ToggleView, confirm_styled, confirm_styled_views, dialog_area,
+        dialog_key, render_dialog,
     },
     text_input::{input_area, input_area_wide, render_input},
 };
