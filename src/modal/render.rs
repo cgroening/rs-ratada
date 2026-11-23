@@ -90,6 +90,48 @@ pub(super) fn render_styled_picker(
     render_framed_picker(frame, skin, entries, chrome, rect)
 }
 
+/// Renders a styled-label picker whose items stand under `headings` (each
+/// `(index, text)` above `items[index]`, ordered by index) and returns its
+/// viewport height. `chrome.cursor` and the checks count the items; the
+/// headings are rows the cursor never takes, and the badge leaves them out.
+pub(super) fn render_sectioned_picker(
+    frame: &mut Frame,
+    skin: &Skin,
+    items: &[(String, Style)],
+    headings: &[(usize, String)],
+    chrome: &PickerChrome<'_>,
+    rect: Rect,
+) -> usize {
+    let heading_style =
+        style::fg(skin.palette.accent_dim).add_modifier(Modifier::BOLD);
+    let mut pending = headings.iter().peekable();
+    let mut entries: Vec<ListItem> = Vec::new();
+    let mut cursor_row = 0;
+    for (index, (label, item_style)) in items.iter().enumerate() {
+        while let Some((_, title)) =
+            pending.next_if(|(before, _)| *before <= index)
+        {
+            let heading = Span::styled(title.clone(), heading_style);
+            entries.push(ListItem::new(Line::from(heading)));
+        }
+        if index == chrome.cursor {
+            cursor_row = entries.len();
+        }
+        let prefix = check_prefix(chrome.checked, index);
+        entries.push(ListItem::new(Line::from(vec![
+            Span::raw(prefix),
+            Span::styled(label.clone(), *item_style),
+        ])));
+    }
+    let total = entries.len();
+    let inner = overlay::framed(frame, rect, skin, chrome.title);
+    let list = render_picker_hints(frame, inner, skin, chrome.hints);
+    let viewport =
+        render_picker_list(frame, list, entries, total, cursor_row, skin);
+    render_picker_badge(frame, rect, skin, items.len(), chrome.cursor);
+    viewport
+}
+
 /// Draws the frame, the hints, the rows and the position badge; returns the
 /// viewport height.
 fn render_framed_picker(

@@ -4,6 +4,7 @@
 //! A mode pair such as `hide`/`show` reads the same checks two ways. `Tab`
 //! switches the mode and inverts every check, so what the checks select stays
 //! the same; the user then edits the set in whichever reading is shorter.
+//! Headings can group the items under titles of their own.
 
 use std::collections::HashSet;
 use std::io;
@@ -16,7 +17,7 @@ use super::SelectItem;
 use super::multi_state::{CONFIRM_HINTS, MultiSelect};
 use super::render::{
     CHECK_PREFIX_WIDTH, PickerChrome, labels_width, picker_area,
-    render_styled_picker,
+    render_sectioned_picker,
 };
 use crate::{
     input,
@@ -40,6 +41,12 @@ pub struct MultiSelectOptions {
     pub advance_on_tick: bool,
     /// The row the cursor opens on (clamped to the last row).
     pub initial_cursor: usize,
+    /// Headings that group the items: `(index, text)` draws `text` above
+    /// `items[index]`, several at one index in their order here. The cursor
+    /// skips them, and the checks, [`MultiChoice::checked`],
+    /// [`Self::initial_cursor`] and the position badge count the items
+    /// alone. A heading at an index past the last item is not drawn.
+    pub headings: Vec<(usize, String)>,
 }
 
 /// What [`multi_select_with`] returns: the checked indices (ascending) and the
@@ -60,7 +67,8 @@ pub struct MultiChoice {
 /// inverts every check, and the frame title reads `title: mode (Tab: other)`.
 /// The inversion counts as an edit, so an empty set it leaves is confirmed as
 /// such. With [`MultiSelectOptions::advance_on_tick`], `Space` also moves to
-/// the next row. The items' keys ([`SelectItem::hotkey`]) are not used here.
+/// the next row. With [`MultiSelectOptions::headings`], titles group the
+/// items. The items' keys ([`SelectItem::hotkey`]) are not used here.
 ///
 /// # Errors
 ///
@@ -93,13 +101,17 @@ pub fn multi_select_with(
         mode: options.initial_mode.min(1),
     };
     let modes = options.modes.as_ref();
+    let headings = drawn_headings(&options.headings, items.len());
     popup(
         tui,
         &mut state,
         |area, _| {
             let labels = items.iter().map(|item| item.label.as_str());
-            let width = labels_width(labels) + CHECK_PREFIX_WIDTH;
-            picker_area(area, items.len(), width, &CONFIRM_HINTS)
+            let titles = headings.iter().map(|(_, title)| title.as_str());
+            let width = (labels_width(labels) + CHECK_PREFIX_WIDTH)
+                .max(labels_width(titles));
+            let rows = items.len() + headings.len();
+            picker_area(area, rows, width, &CONFIRM_HINTS)
         },
         |frame, _| render_bg(frame),
         |frame, rect, state: &Moded| {
@@ -111,8 +123,9 @@ pub fn multi_select_with(
                 checked: Some((&state.list.checked, skin.glyphs.mark)),
                 hints: &hints,
             };
-            let viewport =
-                render_styled_picker(frame, skin, &rows, &chrome, rect);
+            let viewport = render_sectioned_picker(
+                frame, skin, &rows, &headings, &chrome, rect,
+            );
             state.list.viewport.set(viewport);
         },
         |state, key| state.handle_key(key, items.len(), modes.is_some()),
@@ -150,6 +163,21 @@ impl Moded {
     }
 }
 
+/// The headings of `headings` that stand above one of `len` items, ordered
+/// by that item (stable, so several at one index keep their order).
+fn drawn_headings(
+    headings: &[(usize, String)],
+    len: usize,
+) -> Vec<(usize, String)> {
+    let mut drawn: Vec<(usize, String)> = headings
+        .iter()
+        .filter(|(index, _)| *index < len)
+        .cloned()
+        .collect();
+    drawn.sort_by_key(|(index, _)| *index);
+    drawn
+}
+
 /// The indices below `len` that `checked` does not hold.
 pub(super) fn inverted(checked: &HashSet<usize>, len: usize) -> HashSet<usize> {
     (0..len).filter(|index| !checked.contains(index)).collect()
@@ -175,6 +203,7 @@ pub(super) fn moded_title(
 #[cfg(test)]
 mod tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::{Terminal, backend::TestBackend};
 
     use super::*;
     use crate::terminal::{clear_scripted_input, script_keys};
@@ -322,5 +351,97 @@ mod tests {
     #[test]
     fn esc_cancels() {
         assert!(run(&hide_show(), &[3], vec![bare(KeyCode::Esc)]).is_none());
+    }
+
+    fn grouped() -> MultiSelectOptions {
+        MultiSelectOptions {
+            headings: vec![(2, "Closed".to_string()), (0, "Open".to_string())],
+            ..MultiSelectOptions::default()
+        }
+    }
+
+    /// The cursor steps from item to item past the heading between them, and
+    /// the checks count the items alone.
+    #[test]
+    fn the_cursor_skips_the_headings_and_the_checks_count_items() {
+        let keys = vec![
+            bare(KeyCode::Down),
+            bare(KeyCode::Down),
+            bare(KeyCode::Char(' ')),
+            bare(KeyCode::Enter),
+        ];
+        let choice = run(&grouped(), &[], keys).expect("confirmed");
+        assert_eq!(choice.checked, [2]);
+    }
+
+    #[test]
+    fn the_headings_are_ordered_by_item_and_past_the_last_item_dropped() {
+        let headings = vec![
+            (2, "Closed".to_string()),
+            (9, "Gone".to_string()),
+            (0, "Open".to_string()),
+            (0, "Also open".to_string()),
+        ];
+        let drawn = drawn_headings(&headings, 4);
+        let titles: Vec<&str> =
+            drawn.iter().map(|(_, title)| title.as_str()).collect();
+        assert_eq!(titles, ["Open", "Also open", "Closed"]);
+    }
+
+    /// Draws the picker over the items with [`grouped`] headings, the cursor
+    /// on the first item, and returns the text of every screen row.
+    fn rendered_grouped() -> Vec<String> {
+        let (width, height) = (60, 16);
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("a test terminal");
+        let rows: Vec<(String, Style)> = statuses()
+            .into_iter()
+            .map(|item| (item.label, Style::default()))
+            .collect();
+        let headings = drawn_headings(&grouped().headings, rows.len());
+        let checked: HashSet<usize> = HashSet::new();
+        let chrome = PickerChrome {
+            title: "Status",
+            cursor: 0,
+            checked: Some((&checked, "x")),
+            hints: &CONFIRM_HINTS,
+        };
+        terminal
+            .draw(|frame| {
+                let count = rows.len() + headings.len();
+                let rect = picker_area(frame.area(), count, 20, &CONFIRM_HINTS);
+                render_sectioned_picker(
+                    frame,
+                    &skin(),
+                    &rows,
+                    &headings,
+                    &chrome,
+                    rect,
+                );
+            })
+            .expect("the frame draws");
+        let buffer = terminal.backend().buffer();
+        (0..height)
+            .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn each_heading_stands_above_its_first_item() {
+        let rows = rendered_grouped();
+        let row_of = |text: &str| {
+            rows.iter()
+                .position(|row| row.contains(text))
+                .unwrap_or_else(|| panic!("{text} is drawn"))
+        };
+        assert_eq!(row_of("Open") + 1, row_of("open"));
+        assert_eq!(row_of("Closed") + 1, row_of("done") - 1);
+        assert!(row_of("in progress") < row_of("Closed"));
+    }
+
+    #[test]
+    fn the_badge_counts_the_items_without_the_headings() {
+        let rows = rendered_grouped();
+        assert!(rows.iter().any(|row| row.contains("1/4")), "{rows:#?}");
     }
 }
