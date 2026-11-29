@@ -69,6 +69,7 @@ fn rendered_picker(items: &[String], hints: &[(&str, &str)]) -> Vec<String> {
         title: "Pick",
         cursor: 0,
         checked: None,
+        actions: None,
         hints,
     };
     terminal

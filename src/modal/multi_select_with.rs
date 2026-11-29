@@ -4,7 +4,9 @@
 //! A mode pair such as `hide`/`show` reads the same checks two ways. `Tab`
 //! switches the mode and inverts every check, so what the checks select stays
 //! the same; the user then edits the set in whichever reading is shorter.
-//! Headings can group the items under titles of their own.
+//! Headings can group the items under titles of their own, and action items
+//! hand `Enter` back to the caller (a sub-dialog it opens before it shows the
+//! modal again).
 
 use std::collections::HashSet;
 use std::io;
@@ -47,6 +49,12 @@ pub struct MultiSelectOptions {
     /// [`Self::initial_cursor`] and the position badge count the items
     /// alone. A heading at an index past the last item is not drawn.
     pub headings: Vec<(usize, String)>,
+    /// Items that open something of the caller's instead of being ticked:
+    /// `Enter` on one ends the modal with [`MultiChoice::action`] set to it
+    /// and the checks as they stand, `Space` passes over it, and it shows
+    /// the descend glyph where the others show their check. The caller opens
+    /// its dialog and shows the modal again with the checks it got back.
+    pub actions: Vec<usize>,
 }
 
 /// What [`multi_select_with`] returns: the checked indices (ascending) and the
@@ -57,6 +65,9 @@ pub struct MultiChoice {
     pub checked: Vec<usize>,
     /// The index of the active mode in [`MultiSelectOptions::modes`].
     pub mode: usize,
+    /// The action item `Enter` was pressed on ([`MultiSelectOptions::
+    /// actions`]); `None` when the checks were confirmed.
+    pub action: Option<usize>,
 }
 
 /// Lets the user check several of `items`, each drawn in its own style.
@@ -68,7 +79,9 @@ pub struct MultiChoice {
 /// The inversion counts as an edit, so an empty set it leaves is confirmed as
 /// such. With [`MultiSelectOptions::advance_on_tick`], `Space` also moves to
 /// the next row. With [`MultiSelectOptions::headings`], titles group the
-/// items. The items' keys ([`SelectItem::hotkey`]) are not used here.
+/// items. With [`MultiSelectOptions::actions`], `Enter` on an action item
+/// returns it in [`MultiChoice::action`]. The items' keys
+/// ([`SelectItem::hotkey`]) are not used here.
 ///
 /// # Errors
 ///
@@ -99,6 +112,7 @@ pub fn multi_select_with(
     let mut state = Moded {
         list,
         mode: options.initial_mode.min(1),
+        actions: options.actions.iter().copied().collect(),
     };
     let modes = options.modes.as_ref();
     let headings = drawn_headings(&options.headings, items.len());
@@ -121,6 +135,7 @@ pub fn multi_select_with(
                 title: &shown,
                 cursor: state.list.cursor,
                 checked: Some((&state.list.checked, skin.glyphs.mark)),
+                actions: Some((&state.actions, skin.glyphs.descend)),
                 hints: &hints,
             };
             let viewport = render_sectioned_picker(
@@ -132,10 +147,11 @@ pub fn multi_select_with(
     )
 }
 
-/// The multi-select state plus the active mode.
+/// The multi-select state plus the active mode and the action items.
 struct Moded {
     list: MultiSelect,
     mode: usize,
+    actions: HashSet<usize>,
 }
 
 impl Moded {
@@ -152,14 +168,47 @@ impl Moded {
             self.list.replace_checks(inverted(&self.list.checked, len));
             return PopupFlow::Continue;
         }
+        let is_on_action = self.actions.contains(&self.list.cursor);
+        if is_on_action && !input::is_command(key) {
+            match key.code {
+                KeyCode::Enter => return PopupFlow::Done(self.action_choice()),
+                KeyCode::Char(' ') => return PopupFlow::Continue,
+                _ => {}
+            }
+        }
         match self.list.handle_key(key, len) {
             PopupFlow::Done(checked) => PopupFlow::Done(MultiChoice {
-                checked,
+                checked: self.without_actions(checked),
                 mode: self.mode,
+                action: None,
             }),
             PopupFlow::Cancelled => PopupFlow::Cancelled,
             PopupFlow::Continue => PopupFlow::Continue,
         }
+    }
+}
+
+impl Moded {
+    /// What `Enter` on the action item under the cursor returns: the checks
+    /// as they stand (an action item never among them) and the action.
+    fn action_choice(&self) -> MultiChoice {
+        let mut checked: Vec<usize> =
+            self.list.checked.iter().copied().collect();
+        checked.sort_unstable();
+        MultiChoice {
+            checked: self.without_actions(checked),
+            mode: self.mode,
+            action: Some(self.list.cursor),
+        }
+    }
+
+    /// `checked` without the action items (`Enter` on an empty set takes
+    /// the cursor row, which an action item never is).
+    fn without_actions(&self, checked: Vec<usize>) -> Vec<usize> {
+        checked
+            .into_iter()
+            .filter(|index| !self.actions.contains(index))
+            .collect()
     }
 }
 
@@ -400,10 +449,12 @@ mod tests {
             .collect();
         let headings = drawn_headings(&grouped().headings, rows.len());
         let checked: HashSet<usize> = HashSet::new();
+        let actions: HashSet<usize> = [3].into_iter().collect();
         let chrome = PickerChrome {
             title: "Status",
             cursor: 0,
             checked: Some((&checked, "x")),
+            actions: Some((&actions, "\u{bb}")),
             hints: &CONFIRM_HINTS,
         };
         terminal
@@ -443,5 +494,45 @@ mod tests {
     fn the_badge_counts_the_items_without_the_headings() {
         let rows = rendered_grouped();
         assert!(rows.iter().any(|row| row.contains("1/4")), "{rows:#?}");
+    }
+
+    /// The last item ("done") opens something of the caller's.
+    fn with_action() -> MultiSelectOptions {
+        MultiSelectOptions {
+            actions: vec![3],
+            ..MultiSelectOptions::default()
+        }
+    }
+
+    #[test]
+    fn enter_on_an_action_returns_it_with_the_checks_as_they_stand() {
+        let keys = vec![bare(KeyCode::End), bare(KeyCode::Enter)];
+        let choice = run(&with_action(), &[1], keys).expect("ended");
+        assert_eq!(choice.action, Some(3));
+        assert_eq!(choice.checked, [1]);
+    }
+
+    #[test]
+    fn space_passes_over_an_action_and_confirming_leaves_it_out() {
+        let keys = vec![
+            bare(KeyCode::End),
+            bare(KeyCode::Char(' ')),
+            bare(KeyCode::Home),
+            bare(KeyCode::Char(' ')),
+            bare(KeyCode::Enter),
+        ];
+        let choice = run(&with_action(), &[3], keys).expect("confirmed");
+        assert_eq!(choice.action, None);
+        assert_eq!(choice.checked, [0], "a preset action is no check");
+    }
+
+    #[test]
+    fn an_action_shows_the_descend_glyph_in_place_of_its_check() {
+        let rows = rendered_grouped();
+        let done = rows
+            .iter()
+            .find(|row| row.contains("done"))
+            .expect("the action is drawn");
+        assert!(done.contains("\u{bb} done"), "{done}");
     }
 }

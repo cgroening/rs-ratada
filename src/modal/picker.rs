@@ -105,6 +105,7 @@ pub fn select(
                 title,
                 cursor: *cursor,
                 checked: None,
+                actions: None,
                 hints: &SELECT_HINTS,
             };
             page_rows.set(render_picker(frame, skin, items, &chrome, rect));
@@ -144,6 +145,7 @@ pub fn multi_select(
                 title,
                 cursor: state.cursor,
                 checked: Some((&state.checked, skin.glyphs.mark)),
+                actions: None,
                 hints: &hints,
             };
             state
@@ -195,6 +197,7 @@ pub fn select_reorderable(
                 title,
                 cursor: *cursor,
                 checked: None,
+                actions: None,
                 hints: &REORDER_HINTS,
             };
             page_rows.set(render_picker(frame, skin, items, &chrome, rect));
@@ -257,6 +260,7 @@ pub fn select_styled(
                 title,
                 cursor: *cursor,
                 checked: None,
+                actions: None,
                 hints: &SELECT_HINTS,
             };
             let viewport =
@@ -294,6 +298,7 @@ pub fn multi_select_styled(
                 title,
                 cursor: state.cursor,
                 checked: Some((&state.checked, skin.glyphs.mark)),
+                actions: None,
                 hints: &hints,
             };
             let viewport =

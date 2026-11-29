@@ -44,6 +44,9 @@ pub(super) struct PickerChrome<'a> {
     pub(super) title: &'a str,
     pub(super) cursor: usize,
     pub(super) checked: Option<(&'a HashSet<usize>, &'a str)>,
+    /// The action items of a multi-select (with the descend glyph), drawn
+    /// with the glyph in place of the check.
+    pub(super) actions: Option<(&'a HashSet<usize>, &'a str)>,
     pub(super) hints: &'a [(&'a str, &'a str)],
 }
 
@@ -117,7 +120,12 @@ pub(super) fn render_sectioned_picker(
         if index == chrome.cursor {
             cursor_row = entries.len();
         }
-        let prefix = check_prefix(chrome.checked, index);
+        let prefix = match chrome.actions {
+            Some((actions, glyph)) if actions.contains(&index) => {
+                format!("{glyph:<CHECK_PREFIX_WIDTH$}")
+            }
+            _ => check_prefix(chrome.checked, index),
+        };
         entries.push(ListItem::new(Line::from(vec![
             Span::raw(prefix),
             Span::styled(label.clone(), *item_style),
