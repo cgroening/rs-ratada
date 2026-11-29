@@ -7,6 +7,9 @@
 //! the value below, both on the tint; [`tiles`] lays them out and wraps them
 //! onto further pairs of lines when the width runs out.
 //!
+//! A [`band`] is a whole line on a tint, its chips a darker step of it
+//! ([`chip_on`]): a group's header with its count, a week's banner.
+//!
 //! The toolkit has no chip colour of its own: the host passes the tint from
 //! its theme (a style carrying the background), so every app keeps its look.
 
@@ -18,6 +21,10 @@ use unicode_width::UnicodeWidthStr;
 
 /// The blank around a chip's text and between two chips of a [`row`].
 const PAD: &str = " ";
+
+/// How far [`chip_on`] darkens its band for the chip, in `OKLab` lightness
+/// (0..1): a step that sets the chip off without losing the band's hue.
+pub const CHIP_DARKEN: f32 = 0.06;
 
 /// A chip of one text: ` text ` in `fg` on the background of `bg`.
 pub fn chip(text: &str, fg: Style, bg: Style) -> Span<'static> {
@@ -36,6 +43,58 @@ pub fn chip_spans(spans: Vec<Span<'static>>, bg: Style) -> Vec<Span<'static>> {
     );
     chip.push(Span::styled(PAD, bg));
     chip
+}
+
+/// `line` as a band `width` columns wide: cut (with `…` at the edge) or
+/// padded with blanks, the band's `style` under every span, a span's own
+/// colours winning (a chip keeps its darker background).
+pub fn band(line: Line<'static>, width: usize, style: Style) -> Line<'static> {
+    let mut spans = Vec::with_capacity(line.spans.len() + 1);
+    let mut used = 0;
+    for span in line.spans {
+        if used >= width {
+            break;
+        }
+        let room = width - used;
+        let content = if span.content.width() <= room {
+            span.content.into_owned()
+        } else {
+            crate::text::truncate(&span.content, room)
+        };
+        used += content.width();
+        spans.push(Span::styled(content, style.patch(span.style)));
+    }
+    if used < width {
+        spans.push(Span::styled(" ".repeat(width - used), style));
+    }
+    Line::from(spans)
+}
+
+/// A chip of `text` on the band `band`: its background a darker step of the
+/// band's ([`CHIP_DARKEN`]; a band without an RGB background gives its own),
+/// its text in the band's colour.
+pub fn chip_on(text: &str, band: Style) -> Span<'static> {
+    let bg = band.bg.map(darker);
+    let chip_bg = Style {
+        bg,
+        ..Style::default()
+    };
+    let fg = Style {
+        fg: band.fg,
+        add_modifier: band.add_modifier,
+        ..Style::default()
+    };
+    chip(text, fg, chip_bg)
+}
+
+/// `color` darkened by [`CHIP_DARKEN`] when it is RGB, else as it is.
+fn darker(color: ratatui::style::Color) -> ratatui::style::Color {
+    let ratatui::style::Color::Rgb(red, green, blue) = color else {
+        return color;
+    };
+    crate::style::to_ratatui(
+        crate::theme::Color::Rgb(red, green, blue).darken(CHIP_DARKEN),
+    )
 }
 
 /// The chips one after another, one plain blank between two.
@@ -146,6 +205,52 @@ fn padded(text: &str, inner: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    use ratatui::style::Color as RatColor;
+
+    #[test]
+    fn a_band_pads_to_its_width_and_keeps_a_span_s_own_background() {
+        let band_style = Style::default().bg(RatColor::Rgb(35, 40, 58));
+        let own = Style::default().bg(RatColor::Rgb(1, 2, 3));
+        let line = Line::from(vec![Span::raw("ab"), Span::styled("cd", own)]);
+        let banded = band(line, 6, band_style);
+        let text: String = banded
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(text, "abcd  ");
+        assert_eq!(banded.spans[0].style.bg, band_style.bg);
+        assert_eq!(banded.spans[1].style.bg, own.bg);
+        assert_eq!(banded.spans[2].style.bg, band_style.bg);
+    }
+
+    #[test]
+    fn a_band_cuts_what_does_not_fit() {
+        let line = Line::from(vec![Span::raw("abcdef"), Span::raw("gh")]);
+        let banded = band(line, 4, Style::default());
+        let text: String = banded
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(text, "abc\u{2026}");
+    }
+
+    #[test]
+    fn a_chip_on_a_band_is_a_darker_step_of_it_in_its_colour() {
+        let fg = RatColor::Rgb(140, 168, 214);
+        let band_style = Style::default().fg(fg).bg(RatColor::Rgb(35, 40, 58));
+        let chip = chip_on("3", band_style);
+        assert_eq!(chip.content, " 3 ");
+        assert_eq!(chip.style.fg, Some(fg));
+        let Some(RatColor::Rgb(red, green, blue)) = chip.style.bg else {
+            panic!("an RGB band gives an RGB chip");
+        };
+        assert!(
+            u16::from(red) + u16::from(green) + u16::from(blue) < 35 + 40 + 58
+        );
+    }
+
     use ratatui::style::{Color, Modifier};
 
     use super::*;
