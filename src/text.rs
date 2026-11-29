@@ -12,18 +12,24 @@ pub fn truncate(text: &str, width: usize) -> String {
     if text.width() <= width {
         return text.to_string();
     }
-    let budget = width.saturating_sub(1);
+    let mut result = fitting_prefix(text, width.saturating_sub(1));
+    result.push('\u{2026}');
+    result
+}
+
+/// The longest start of `text` at most `budget` columns wide, measured as
+/// the terminal draws it: the whole prefix at once, so an emoji's
+/// variation selector (`❤️`, two columns) counts as the terminal counts it
+/// rather than char by char (one column).
+pub(crate) fn fitting_prefix(text: &str, budget: usize) -> String {
     let mut result = String::new();
-    let mut used = 0;
     for ch in text.chars() {
-        let char_width = ch.width().unwrap_or(0);
-        if used + char_width > budget {
+        result.push(ch);
+        if result.width() > budget {
+            result.pop();
             break;
         }
-        result.push(ch);
-        used += char_width;
     }
-    result.push('\u{2026}');
     result
 }
 
@@ -142,6 +148,19 @@ fn split_to_width(text: &str, width: usize) -> Vec<String> {
         pieces.push(current);
     }
     pieces
+}
+
+#[cfg(test)]
+mod emoji_tests {
+    use super::*;
+
+    #[test]
+    fn an_emoji_with_its_variation_selector_counts_two_columns() {
+        let text = "\u{2764}\u{fe0f} Urlaub am Meer";
+        let cut = truncate(text, 6);
+        assert!(cut.width() <= 6, "{cut:?} is {} wide", cut.width());
+        assert_eq!(fitting_prefix("\u{2764}\u{fe0f}ab", 2), "\u{2764}\u{fe0f}");
+    }
 }
 
 #[cfg(test)]

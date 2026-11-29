@@ -64,6 +64,16 @@ impl MultiSelect {
         }
     }
 
+    /// Counts the checks as the user's from the start, so an empty set is
+    /// confirmed as such.
+    #[must_use]
+    pub(super) fn edited(self) -> Self {
+        Self {
+            has_edited: true,
+            ..self
+        }
+    }
+
     /// Replaces the checks as a user edit (e.g. inverted by a mode switch).
     pub(super) fn replace_checks(&mut self, checks: HashSet<usize>) {
         self.checked = checks;

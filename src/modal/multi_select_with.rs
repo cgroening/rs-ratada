@@ -55,6 +55,10 @@ pub struct MultiSelectOptions {
     /// the descend glyph where the others show their check. The caller opens
     /// its dialog and shows the modal again with the checks it got back.
     pub actions: Vec<usize>,
+    /// The checks count as the user's from the start: `Enter` with nothing
+    /// checked confirms the empty set instead of taking the cursor row. For
+    /// a modal shown again after an action, whose checks the user set.
+    pub edited: bool,
 }
 
 /// What [`multi_select_with`] returns: the checked indices (ascending) and the
@@ -109,6 +113,7 @@ pub fn multi_select_with(
     } else {
         list
     };
+    let list = if options.edited { list.edited() } else { list };
     let mut state = Moded {
         list,
         mode: options.initial_mode.min(1),
@@ -524,6 +529,20 @@ mod tests {
         let choice = run(&with_action(), &[3], keys).expect("confirmed");
         assert_eq!(choice.action, None);
         assert_eq!(choice.checked, [0], "a preset action is no check");
+    }
+
+    #[test]
+    fn enter_with_nothing_checked_confirms_the_empty_set_when_edited() {
+        let options = MultiSelectOptions {
+            edited: true,
+            ..with_action()
+        };
+        let choice =
+            run(&options, &[], vec![bare(KeyCode::Enter)]).expect("ended");
+        assert_eq!(choice.checked, Vec::<usize>::new());
+        let fresh = run(&with_action(), &[], vec![bare(KeyCode::Enter)])
+            .expect("ended");
+        assert_eq!(fresh.checked, [0], "unedited, Enter takes the cursor row");
     }
 
     #[test]

@@ -121,6 +121,26 @@ impl Color {
         })
     }
 
+    /// A variant whose OKLab lightness is `factor` times this one's
+    /// (clamped to 0..1): a relative darken (`factor` below 1) that keeps
+    /// darker colours apart, where [`Self::darken`] takes them all to
+    /// black. `Default` is unchanged.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ratada::theme::Color;
+    /// let (light, dark) = (Color::hex("#8bd3cd"), Color::hex("#4a7a50"));
+    /// assert_ne!(light.scale_lightness(0.35), dark.scale_lightness(0.35));
+    /// assert_eq!(light.darken(0.8), dark.darken(0.8), "both black");
+    /// ```
+    #[must_use]
+    pub fn scale_lightness(self, factor: f32) -> Color {
+        self.adjust(|color| {
+            color.lightness = (color.lightness * factor).clamp(0.0, 1.0);
+        })
+    }
+
     /// A lighter variant: raises OKLab lightness by `amount` (0..1). `Default`
     /// is unchanged.
     #[must_use]
@@ -381,6 +401,15 @@ mod tests {
     fn hsl_and_oklch_leave_default_none() {
         assert_eq!(Color::Default.to_hsl(), None);
         assert_eq!(Color::Default.to_oklch(), None);
+    }
+
+    #[test]
+    fn scale_lightness_keeps_dark_colours_apart_and_default_stays() {
+        let base = Color::hex("#4a7a50");
+        let scaled = base.scale_lightness(0.35);
+        assert!(scaled.luminance() < base.luminance());
+        assert!(scaled.luminance() > 0.0, "not black");
+        assert_eq!(Color::Default.scale_lightness(0.35), Color::Default);
     }
 
     #[test]

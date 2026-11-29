@@ -166,6 +166,9 @@ pub(super) fn clip_spans(
     if total <= max {
         return spans;
     }
+    if max == 0 {
+        return Vec::new();
+    }
     let budget = max.saturating_sub(1);
     let mut out: Vec<Span<'static>> = Vec::new();
     let mut used = 0usize;
@@ -173,26 +176,24 @@ pub(super) fn clip_spans(
         if used >= budget {
             break;
         }
-        let mut text = String::new();
-        for ch in span.content.chars() {
-            let cw = ch_width(ch);
-            if used + cw > budget {
-                break;
-            }
-            text.push(ch);
-            used += cw;
-        }
+        let text = crate::text::fitting_prefix(&span.content, budget - used);
+        let is_cut = text.len() < span.content.len();
         if !text.is_empty() {
+            used += unicode_width::UnicodeWidthStr::width(text.as_str());
             out.push(Span::styled(text, span.style));
+        }
+        // A span cut short ends the line: the ellipsis follows it.
+        if is_cut {
+            break;
         }
     }
     out.push(Span::styled("\u{2026}".to_string(), ellipsis));
     out
 }
 
-/// Display width of a span's content.
+/// Display width of a span's content, as the terminal draws it.
 fn span_width(span: &Span) -> usize {
-    span.content.chars().map(ch_width).sum()
+    unicode_width::UnicodeWidthStr::width(span.content.as_ref())
 }
 
 // --- edit-mode style overlay --------------------------------------------

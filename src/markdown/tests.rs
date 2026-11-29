@@ -711,3 +711,14 @@ fn an_empty_heading_keeps_a_line() {
     let mapped = render_block_mapped("text\n\n##\n\nmore", 40, &sheet());
     assert_eq!(mapped[2].source, Some(6), "the heading's own line");
 }
+
+#[test]
+fn clip_spans_measures_an_emoji_as_the_terminal_draws_it() {
+    let spans = vec![Span::raw("\u{2708}\u{fe0f} Urlaub in Lissabon")];
+    let clipped = clip_spans(spans, 8, Style::default());
+    let text: String =
+        clipped.iter().map(|span| span.content.as_ref()).collect();
+    let width = unicode_width::UnicodeWidthStr::width(text.as_str());
+    assert!(width <= 8, "{text:?} is {width} wide");
+    assert!(clip_spans(vec![Span::raw("abc")], 0, Style::default()).is_empty());
+}
