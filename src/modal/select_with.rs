@@ -2,8 +2,14 @@
 //!
 //! A unique key picks its item at once; a key shared by several items walks
 //! the cursor through them instead, so the user can still choose with `Enter`.
+//!
+//! A note ([`SelectOptions::note`]) stands above the entries: lines the caller
+//! builds for a width and styles, for what the frame title cannot hold. The
+//! box widens to the widest note line, up to [`NOTE_MAX_WIDTH`], as the date
+//! picker's does.
 
 use std::cell::Cell;
+use std::fmt;
 use std::io;
 
 use crossterm::event::{KeyCode, KeyEvent};
@@ -12,16 +18,18 @@ use ratatui::{
     layout::Rect,
     style::Style,
     text::{Line, Span},
-    widgets::ListItem,
+    widgets::{ListItem, Paragraph},
 };
 
 use super::ModalSignal;
 use super::picker::{navigate_list, navigate_list_without_vim};
 use super::render::{
-    SELECT_HINTS, labels_width, picker_area, render_picker_badge,
-    render_picker_hints, render_picker_list,
+    PICKER_ROW_CHROME, SELECT_HINTS, labels_width, picker_area,
+    render_picker_badge, render_picker_hints, render_picker_list,
 };
 use crate::{
+    chrome::MODAL_CHROME_WIDTH,
+    date_picker::{NOTE_MAX_WIDTH, NoteFn},
     input,
     overlay::{self, PopupFlow, popup},
     style,
@@ -99,8 +107,8 @@ impl SelectItem {
 }
 
 /// Opt-in behaviour of [`select_with`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SelectOptions {
+#[derive(Clone, Copy)]
+pub struct SelectOptions<'a> {
     /// `j`/`k` move the cursor, as in [`super::select`]. Turn this off when an
     /// item's key is `j` or `k`, which navigation would otherwise take first.
     pub vim_keys: bool,
@@ -109,15 +117,31 @@ pub struct SelectOptions {
     /// cursor moves on, so the user always sees what is set. `None` marks
     /// nothing.
     pub current: Option<usize>,
+    /// Lines above the entries that say what is chosen for (the item a
+    /// question is about, in full), or `None`. A blank line separates them
+    /// from the entries.
+    pub note: Option<NoteFn<'a>>,
 }
 
-impl Default for SelectOptions {
+impl fmt::Debug for SelectOptions<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SelectOptions")
+            .field("vim_keys", &self.vim_keys)
+            .field("current", &self.current)
+            .field("note", &self.note.map(|_| "<fn>"))
+            .finish()
+    }
+}
+
+impl Default for SelectOptions<'_> {
     /// The behaviour of [`super::select`]: `j`/`k` move the cursor, no entry
     /// is marked as current.
     fn default() -> Self {
         Self {
             vim_keys: true,
             current: None,
+            note: None,
         }
     }
 }
@@ -142,7 +166,7 @@ pub fn select_with(
     title: &str,
     items: &[SelectItem],
     initial: usize,
-    options: &SelectOptions,
+    options: &SelectOptions<'_>,
     render_bg: impl Fn(&mut Frame),
 ) -> io::Result<ModalSignal<usize>> {
     if items.is_empty() {
@@ -156,7 +180,7 @@ pub fn select_with(
         &mut cursor,
         |area, _| {
             let width = keyed_width(items, current.is_some());
-            picker_area(area, items.len(), width, &SELECT_HINTS)
+            noted_area(area, items.len(), width, options)
         },
         |frame, _| render_bg(frame),
         |frame, rect, cursor: &usize| {
@@ -164,6 +188,7 @@ pub fn select_with(
                 title,
                 items,
                 current,
+                note: options.note,
             };
             page_rows.set(list.render(frame, skin, *cursor, rect));
         },
@@ -222,7 +247,7 @@ fn navigate(
     key: KeyEvent,
     len: usize,
     page: usize,
-    options: SelectOptions,
+    options: SelectOptions<'_>,
 ) -> bool {
     if options.vim_keys {
         navigate_list(cursor, key, len, page)
@@ -264,12 +289,47 @@ fn keyed_width(items: &[SelectItem], has_current: bool) -> usize {
     keys + labels + mark
 }
 
-/// What the keyed picker draws: its frame title, its entries and the entry
-/// that applies.
+/// The box of a list of `count` entries, `width` columns each, in `area`:
+/// [`picker_area`], wider for a note's widest line and taller by its lines
+/// and the blank line under it.
+fn noted_area(
+    area: Rect,
+    count: usize,
+    width: usize,
+    options: &SelectOptions<'_>,
+) -> Rect {
+    let Some(note) = options.note else {
+        return picker_area(area, count, width, &SELECT_HINTS);
+    };
+    let list = width.saturating_add(PICKER_ROW_CHROME);
+    let room = usize::from(
+        area.width
+            .saturating_sub(MODAL_CHROME_WIDTH)
+            .min(NOTE_MAX_WIDTH),
+    )
+    .max(list);
+    let widest = note(columns(room)).iter().map(Line::width).max();
+    let content = widest.unwrap_or(0).clamp(list, room);
+    let width = content.saturating_sub(PICKER_ROW_CHROME);
+    // The width decides how the note wraps, and so how many rows it takes
+    let wide = picker_area(area, count, width, &SELECT_HINTS);
+    let inner = wide.width.saturating_sub(MODAL_CHROME_WIDTH);
+    let rows = note(inner).len() + 1;
+    picker_area(area, count + rows, width, &SELECT_HINTS)
+}
+
+/// `width` as the columns a note is built for.
+fn columns(width: usize) -> u16 {
+    u16::try_from(width).unwrap_or(u16::MAX)
+}
+
+/// What the keyed picker draws: its frame title, the note above its
+/// entries, its entries and the entry that applies.
 struct KeyedList<'a> {
     title: &'a str,
     items: &'a [SelectItem],
     current: Option<usize>,
+    note: Option<NoteFn<'a>>,
 }
 
 impl KeyedList<'_> {
@@ -283,7 +343,8 @@ impl KeyedList<'_> {
         rect: Rect,
     ) -> usize {
         let framed = overlay::framed(frame, rect, skin, self.title);
-        let inner = render_picker_hints(frame, framed, skin, &SELECT_HINTS);
+        let below = render_picker_hints(frame, framed, skin, &SELECT_HINTS);
+        let inner = self.render_note(frame, below);
         let has_keys =
             self.items.iter().any(|item| item.usable_hotkey().is_some());
         let key_style = style::fg(skin.palette.foreground_dim);
@@ -313,6 +374,31 @@ impl KeyedList<'_> {
     }
 }
 
+impl KeyedList<'_> {
+    /// Draws the note at the top of `inner` with the blank line under it,
+    /// and returns the room left for the entries; all of `inner` without a
+    /// note.
+    fn render_note(&self, frame: &mut Frame, inner: Rect) -> Rect {
+        let Some(note) = self.note else {
+            return inner;
+        };
+        let lines = note(inner.width);
+        let rows = u16::try_from(lines.len() + 1)
+            .unwrap_or(u16::MAX)
+            .min(inner.height.saturating_sub(1));
+        let area = Rect {
+            height: rows,
+            ..inner
+        };
+        frame.render_widget(Paragraph::new(lines), area);
+        Rect {
+            y: inner.y + rows,
+            height: inner.height - rows,
+            ..inner
+        }
+    }
+}
+
 /// The `[K] ` column of one row: the key in upper case, or blanks.
 pub(super) fn key_prefix(item: &SelectItem) -> String {
     match item.usable_hotkey() {
@@ -322,224 +408,4 @@ pub(super) fn key_prefix(item: &SelectItem) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use ratatui::{Terminal, backend::TestBackend};
-
-    use super::*;
-    use crate::terminal::{clear_scripted_input, script_keys};
-    use crate::theme::{
-        ColorOverrides, GlyphVariant, Glyphs, Palette, ThemeRegistry,
-    };
-
-    const WIDTH: u16 = 60;
-    const HEIGHT: u16 = 16;
-
-    fn skin() -> Skin {
-        let base = ThemeRegistry::builtin().resolve("default");
-        Skin::new(
-            Palette::resolve(base, &ColorOverrides::default()),
-            Glyphs::new(GlyphVariant::Unicode),
-        )
-    }
-
-    /// "-", Code, Familie, Finanzen, Kinder, plus one entry without a key.
-    fn categories() -> Vec<SelectItem> {
-        vec![
-            SelectItem::new("-").hotkey('-'),
-            SelectItem::new("Code").hotkey('C'),
-            SelectItem::new("Familie").hotkey('F'),
-            SelectItem::new("Finanzen").hotkey('F'),
-            SelectItem::new("Kinder").hotkey('K'),
-            SelectItem::new("Other"),
-        ]
-    }
-
-    fn bare(code: KeyCode) -> KeyEvent {
-        KeyEvent::new(code, KeyModifiers::NONE)
-    }
-
-    /// Runs the picker over `items` with `keys` scripted and returns its
-    /// answer; every scripted key must have been read.
-    fn run(
-        items: &[SelectItem],
-        options: SelectOptions,
-        keys: Vec<KeyEvent>,
-    ) -> ModalSignal<usize> {
-        let mut tui = Tui::for_test(WIDTH, HEIGHT).expect("a test terminal");
-        script_keys(keys);
-        let answer =
-            select_with(&mut tui, &skin(), "Pick", items, 0, &options, |_| {})
-                .expect("the scripted modal runs");
-        clear_scripted_input();
-        answer
-    }
-
-    fn picked(answer: &ModalSignal<usize>) -> Option<usize> {
-        match answer {
-            ModalSignal::Value(index) => Some(*index),
-            _ => None,
-        }
-    }
-
-    #[test]
-    fn a_unique_key_picks_its_entry() {
-        assert_eq!(hotkey_hit(&categories(), 0, 'K'), HotkeyHit::Pick(4));
-        assert_eq!(hotkey_hit(&categories(), 0, '-'), HotkeyHit::Pick(0));
-    }
-
-    #[test]
-    fn letters_match_regardless_of_case() {
-        assert_eq!(hotkey_hit(&categories(), 0, 'k'), HotkeyHit::Pick(4));
-        assert_eq!(hotkey_hit(&categories(), 0, 'c'), HotkeyHit::Pick(1));
-    }
-
-    #[test]
-    fn a_shared_key_steps_to_the_next_match_below_the_cursor_and_wraps() {
-        let items = categories();
-        assert_eq!(hotkey_hit(&items, 0, 'f'), HotkeyHit::Move(2));
-        assert_eq!(hotkey_hit(&items, 2, 'f'), HotkeyHit::Move(3));
-        assert_eq!(hotkey_hit(&items, 3, 'f'), HotkeyHit::Move(2));
-        assert_eq!(hotkey_hit(&items, 5, 'f'), HotkeyHit::Move(2));
-    }
-
-    #[test]
-    fn a_key_no_entry_has_misses() {
-        assert_eq!(hotkey_hit(&categories(), 0, 'x'), HotkeyHit::Miss);
-    }
-
-    #[test]
-    fn a_space_or_control_character_is_no_key() {
-        let items = [
-            SelectItem::new("space").hotkey(' '),
-            SelectItem::new("tab").hotkey('\t'),
-        ];
-        assert_eq!(hotkey_hit(&items, 0, ' '), HotkeyHit::Miss);
-        assert_eq!(hotkey_hit(&items, 0, '\t'), HotkeyHit::Miss);
-        assert_eq!(key_prefix(&items[0]), KEY_PREFIX_BLANK);
-    }
-
-    #[test]
-    fn the_key_column_shows_the_key_in_upper_case_or_blanks() {
-        assert_eq!(key_prefix(&SelectItem::new("x").hotkey('k')), "[K] ");
-        assert_eq!(key_prefix(&SelectItem::new("x").hotkey('-')), "[-] ");
-        assert_eq!(key_prefix(&SelectItem::new("x")), "    ");
-    }
-
-    #[test]
-    fn pressing_a_unique_key_closes_the_picker_on_its_entry() {
-        let answer = run(
-            &categories(),
-            SelectOptions::default(),
-            vec![bare(KeyCode::Char('K'))],
-        );
-        assert_eq!(picked(&answer), Some(4));
-    }
-
-    #[test]
-    fn pressing_a_shared_key_moves_and_enter_confirms() {
-        let keys = vec![
-            bare(KeyCode::Char('f')),
-            bare(KeyCode::Char('f')),
-            bare(KeyCode::Enter),
-        ];
-        let answer = run(&categories(), SelectOptions::default(), keys);
-        assert_eq!(picked(&answer), Some(3));
-    }
-
-    #[test]
-    fn a_ctrl_chord_is_not_a_key() {
-        let keys = vec![
-            KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
-            bare(KeyCode::Enter),
-        ];
-        let answer = run(&categories(), SelectOptions::default(), keys);
-        assert_eq!(picked(&answer), Some(0));
-    }
-
-    /// With vim keys on, navigation takes `k` before the entry's key can.
-    #[test]
-    fn vim_keys_take_j_and_k_first() {
-        let keys = vec![bare(KeyCode::Char('k')), bare(KeyCode::Enter)];
-        let answer = run(&categories(), SelectOptions::default(), keys);
-        assert_eq!(picked(&answer), Some(5));
-    }
-
-    #[test]
-    fn without_vim_keys_k_picks_its_entry_and_j_does_not_move() {
-        let options = SelectOptions {
-            vim_keys: false,
-            ..SelectOptions::default()
-        };
-        let keys = vec![bare(KeyCode::Char('j')), bare(KeyCode::Char('k'))];
-        assert_eq!(picked(&run(&categories(), options, keys)), Some(4));
-        let keys = vec![bare(KeyCode::Down), bare(KeyCode::Enter)];
-        assert_eq!(picked(&run(&categories(), options, keys)), Some(1));
-    }
-
-    #[test]
-    fn the_list_shows_its_keys_at_the_bottom() {
-        let rows = rendered(&categories());
-        assert!(rows.iter().any(|row| row.contains("Enter pick")));
-        assert!(rows.iter().any(|row| row.contains("Esc cancel")));
-    }
-
-    #[test]
-    fn the_rows_carry_the_key_column_only_when_an_entry_has_a_key() {
-        let keyed = rendered(&categories());
-        assert!(keyed.iter().any(|row| row.contains("[K] Kinder")));
-        assert!(keyed.iter().any(|row| row.contains("    Other")));
-        let plain = rendered(&[SelectItem::new("Kinder")]);
-        // The label starts right after the frame's side padding and the
-        // pointer column, which marks the cursor row.
-        assert!(plain.iter().any(|row| row.contains("│  \u{203a} Kinder")));
-    }
-
-    #[test]
-    fn the_current_entry_opens_under_the_cursor_and_keeps_its_check() {
-        let options = SelectOptions {
-            current: Some(2),
-            ..SelectOptions::default()
-        };
-        let keys = vec![bare(KeyCode::Enter)];
-        assert_eq!(picked(&run(&categories(), options, keys)), Some(2));
-
-        let rows = rendered_with(&categories(), Some(2), 0);
-        let familie = rows.iter().find(|row| row.contains("Familie")).unwrap();
-        assert!(familie.contains("Familie \u{2713}"), "{familie:?}");
-        let code = rows.iter().find(|row| row.contains("Code")).unwrap();
-        assert!(!code.contains('\u{2713}'));
-    }
-
-    /// Draws the keyed list on a real frame and returns its rows as text.
-    fn rendered(items: &[SelectItem]) -> Vec<String> {
-        rendered_with(items, None, 0)
-    }
-
-    /// Like [`rendered`], with an entry marked as current and the cursor on
-    /// `cursor`.
-    fn rendered_with(
-        items: &[SelectItem],
-        current: Option<usize>,
-        cursor: usize,
-    ) -> Vec<String> {
-        let backend = TestBackend::new(WIDTH, HEIGHT);
-        let mut terminal = Terminal::new(backend).expect("a test terminal");
-        terminal
-            .draw(|frame| {
-                let rect =
-                    picker_area(frame.area(), items.len(), 10, &SELECT_HINTS);
-                let list = KeyedList {
-                    title: "Pick",
-                    items,
-                    current,
-                };
-                list.render(frame, &skin(), cursor, rect);
-            })
-            .expect("the frame draws");
-        let buffer = terminal.backend().buffer();
-        (0..HEIGHT)
-            .map(|y| (0..WIDTH).map(|x| buffer[(x, y)].symbol()).collect())
-            .collect()
-    }
-}
+mod tests;

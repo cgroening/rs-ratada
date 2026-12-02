@@ -263,7 +263,7 @@ pub(super) const CHECK_PREFIX_WIDTH: usize = 2;
 
 /// Columns a picker row spends beside its label: the pointer column (glyph
 /// and gap) and the scrollbar column.
-const PICKER_ROW_CHROME: usize = 3;
+pub(super) const PICKER_ROW_CHROME: usize = 3;
 
 /// The popup rect for the list pickers: as wide as the widest row
 /// (`content_width` columns of label, plus the pointer and scrollbar columns)
