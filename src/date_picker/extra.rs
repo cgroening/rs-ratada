@@ -10,6 +10,10 @@
 //! caller builds for a width and styles, for what the frame title cannot hold.
 //! The box widens to the widest note line, up to [`NOTE_MAX_WIDTH`], and
 //! centres the calendar below it.
+//!
+//! A day filter ([`DatePickerOptions::selectable`]) keeps days out of reach:
+//! the cursor steps over them, they are drawn dimmed and crossed out, and a
+//! typed one reads as invalid.
 
 use std::{fmt, io};
 
@@ -32,6 +36,9 @@ pub const NOTE_MAX_WIDTH: u16 = 44;
 /// the body of a styled dialog: it is called on every draw, so a note that
 /// wraps to the width follows a resize.
 pub type NoteFn<'a> = &'a dyn Fn(u16) -> Vec<Line<'static>>;
+
+/// Tells whether a day may be picked: `false` keeps it out of reach.
+pub type DayFilter<'a> = &'a dyn Fn(NaiveDate) -> bool;
 
 /// The keys the calendar uses itself; an extra key equal to one is ignored.
 const RESERVED_KEYS: [char; 5] = ['h', 'j', 'k', 'l', OPEN_KEY];
@@ -82,6 +89,13 @@ pub struct DatePickerOptions<'a> {
     /// date is asked for, what is known about it), or `None`. A blank line
     /// separates them from the calendar.
     pub note: Option<NoteFn<'a>>,
+    /// The days that may be picked, or `None` for every day. The cursor
+    /// steps over the others (an arrow to the next day that may be picked in
+    /// its direction, a week or month jump onward from where it lands), a
+    /// start day among them moves forward, and a typed one reads as invalid.
+    /// When no day can be reached the cursor stays where it is and `Enter`
+    /// does nothing.
+    pub selectable: Option<DayFilter<'a>>,
 }
 
 impl fmt::Debug for DatePickerOptions<'_> {
@@ -93,6 +107,7 @@ impl fmt::Debug for DatePickerOptions<'_> {
             .field("allow_clear", &self.allow_clear)
             .field("extra", &self.extra)
             .field("note", &self.note.map(|_| "<fn>"))
+            .field("selectable", &self.selectable.map(|_| "<fn>"))
             .finish()
     }
 }
@@ -117,7 +132,9 @@ pub fn date_picker_with(
         entry: None,
         week_column: week_column(),
         extra: usable_keys(options.extra),
+        selectable: options.selectable,
     };
+    state.cursor = state.settle(state.cursor, state.cursor, 1);
     popup_with_paste(
         tui,
         &mut state,
@@ -274,12 +291,13 @@ mod tests {
         NaiveDate::from_ymd_opt(2026, 6, 15).expect("a real date")
     }
 
-    fn picker(extra: &[ExtraKey]) -> Picker {
+    fn picker(extra: &[ExtraKey]) -> Picker<'static> {
         Picker {
             cursor: start(),
             entry: None,
             week_column: WeekColumn::Shown,
             extra: usable_keys(extra),
+            selectable: None,
         }
     }
 
@@ -359,6 +377,7 @@ mod tests {
             allow_clear: false,
             extra: &[],
             note,
+            selectable: None,
         }
     }
 

@@ -22,8 +22,9 @@
 //! "E inbox"): they appear in the hint footer and close the picker with
 //! [`DatePick::Extra`]. It also takes a note above the calendar, lines the
 //! caller styles that say what the date is for ("Recreate on", the task and
-//! the dates taken already), for which the box widens. [`date_picker`] offers
-//! neither, so it looks and behaves as it always did.
+//! the dates taken already), for which the box widens, and a day filter that
+//! keeps days out of reach (a host's blocked weekdays). [`date_picker`] offers
+//! none of them, so it looks and behaves as it always did.
 
 use std::io;
 
@@ -55,7 +56,7 @@ pub use crate::week_column::{WeekColumn, set_week_column, week_column};
 mod extra;
 
 pub use extra::{
-    DatePick, DatePickerOptions, ExtraKey, NOTE_MAX_WIDTH, NoteFn,
+    DatePick, DatePickerOptions, DayFilter, ExtraKey, NOTE_MAX_WIDTH, NoteFn,
     date_picker_with,
 };
 
@@ -71,15 +72,59 @@ const ENTRY_MAX_LEN: usize = 10;
 const WEEKDAY_NAMES: [&str; 7] = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"];
 /// The weekday index (Monday = 0) at which the weekend begins (Saturday).
 const WEEKEND_START: u32 = 5;
+/// How many days the cursor searches for one that may be picked before it
+/// gives up: a year, so a filter that blocks every day cannot loop forever.
+const SEARCH_DAYS: u32 = 366;
 
 /// The picker state: the day under the cursor, the typed-entry field while it
 /// is open, and the week-column setting the picker opened with.
-struct Picker {
+struct Picker<'a> {
     cursor: NaiveDate,
     entry: Option<DateEntry<NaiveDate>>,
     week_column: WeekColumn,
     /// The caller's own keys, shown in the hints (none for `date_picker`).
     extra: Vec<ExtraKey>,
+    /// The days that may be picked; every day when `None`.
+    selectable: Option<DayFilter<'a>>,
+}
+
+impl Picker<'_> {
+    /// Whether `day` may be picked.
+    fn is_selectable(&self, day: NaiveDate) -> bool {
+        self.selectable.is_none_or(|filter| filter(day))
+    }
+
+    /// The day the cursor lands on for a move to `target`: `target` when it
+    /// may be picked, else the next day that may be, going `direction` (`1`
+    /// or `-1`) from it, else `from` when none is found within
+    /// [`SEARCH_DAYS`].
+    fn settle(
+        &self,
+        target: NaiveDate,
+        from: NaiveDate,
+        direction: i64,
+    ) -> NaiveDate {
+        let mut day = target;
+        for _ in 0..SEARCH_DAYS {
+            if self.is_selectable(day) {
+                return day;
+            }
+            day = shift(day, direction);
+        }
+        from
+    }
+
+    /// Moves the cursor by `days` and then on to the next day that may be
+    /// picked in the direction of the move.
+    fn move_by(&mut self, days: i64) {
+        self.move_to(shift(self.cursor, days), days.signum());
+    }
+
+    /// Moves the cursor to `target`, or on from it `direction`, to a day that
+    /// may be picked; it stays when there is none.
+    fn move_to(&mut self, target: NaiveDate, direction: i64) {
+        self.cursor = self.settle(target, self.cursor, direction);
+    }
 }
 
 /// Opens the calendar at `current` (or today). `allow_clear` lets `Del` return
@@ -100,6 +145,7 @@ pub fn date_picker(
         allow_clear,
         extra: &[],
         note: None,
+        selectable: None,
     };
     Ok(match date_picker_with(tui, skin, &options, render_bg)? {
         ModalSignal::Value(DatePick::Date(date)) => ModalSignal::Value(date),
@@ -119,7 +165,7 @@ pub fn date_picker(
 /// guards below are reachable from a test: everything in the popup loop needs a
 /// live terminal.
 fn handle_key(
-    state: &mut Picker,
+    state: &mut Picker<'_>,
     key: KeyEvent,
     allow_clear: bool,
 ) -> PopupFlow<Option<NaiveDate>> {
@@ -134,14 +180,15 @@ fn handle_key(
 /// everything else edits the field - including the `Ctrl` chords the calendar
 /// branch refuses.
 fn handle_entry_key(
-    state: &mut Picker,
+    state: &mut Picker<'_>,
     key: KeyEvent,
 ) -> PopupFlow<Option<NaiveDate>> {
+    let selectable = state.selectable;
     let Some(entry) = state.entry.as_mut() else {
         return PopupFlow::Continue;
     };
     match entry.handle_key(key) {
-        EntryAction::Committed => match parse_entry(entry) {
+        EntryAction::Committed => match typed_date(entry, selectable) {
             Some(date) => PopupFlow::Done(Some(date)),
             None => PopupFlow::Continue,
         },
@@ -159,7 +206,7 @@ fn handle_entry_key(
 
 /// Applies one key while the calendar has the keyboard.
 fn handle_calendar_key(
-    state: &mut Picker,
+    state: &mut Picker<'_>,
     key: KeyEvent,
     allow_clear: bool,
 ) -> PopupFlow<Option<NaiveDate>> {
@@ -172,35 +219,35 @@ fn handle_calendar_key(
     }
     match key.code {
         KeyCode::Left | KeyCode::Char('h') => {
-            state.cursor = shift(state.cursor, -1);
+            state.move_by(-1);
             PopupFlow::Continue
         }
         KeyCode::Right | KeyCode::Char('l') => {
-            state.cursor = shift(state.cursor, 1);
+            state.move_by(1);
             PopupFlow::Continue
         }
         KeyCode::Up | KeyCode::Char('k') => {
-            state.cursor = shift(state.cursor, -7);
+            state.move_by(-7);
             PopupFlow::Continue
         }
         KeyCode::Down | KeyCode::Char('j') => {
-            state.cursor = shift(state.cursor, 7);
+            state.move_by(7);
             PopupFlow::Continue
         }
         KeyCode::PageUp => {
-            state.cursor = add_months(state.cursor, -1);
+            state.move_to(add_months(state.cursor, -1), -1);
             PopupFlow::Continue
         }
         KeyCode::PageDown => {
-            state.cursor = add_months(state.cursor, 1);
+            state.move_to(add_months(state.cursor, 1), 1);
             PopupFlow::Continue
         }
         KeyCode::Home => {
-            state.cursor = first_of_month(state.cursor);
+            state.move_to(first_of_month(state.cursor), 1);
             PopupFlow::Continue
         }
         KeyCode::End => {
-            state.cursor = last_of_month(state.cursor);
+            state.move_to(last_of_month(state.cursor), -1);
             PopupFlow::Continue
         }
         KeyCode::Char(OPEN_KEY) => {
@@ -211,7 +258,9 @@ fn handle_calendar_key(
             ));
             PopupFlow::Continue
         }
-        KeyCode::Enter => PopupFlow::Done(Some(state.cursor)),
+        KeyCode::Enter if state.is_selectable(state.cursor) => {
+            PopupFlow::Done(Some(state.cursor))
+        }
         KeyCode::Delete | KeyCode::Backspace if allow_clear => {
             PopupFlow::Done(None)
         }
@@ -223,7 +272,7 @@ fn handle_calendar_key(
 /// Routes a bracketed paste into the entry field; the calendar has nothing to
 /// paste into and ignores it.
 fn handle_paste(
-    state: &mut Picker,
+    state: &mut Picker<'_>,
     text: &str,
 ) -> PopupFlow<Option<NaiveDate>> {
     if let Some(entry) = state.entry.as_mut() {
@@ -235,13 +284,23 @@ fn handle_paste(
 
 /// Moves the calendar onto the typed date as soon as the text parses, so the
 /// grid and the visible month follow the value being typed.
-fn preview(state: &mut Picker) {
+fn preview(state: &mut Picker<'_>) {
     let Some(entry) = state.entry.as_ref() else {
         return;
     };
-    if let Some(date) = parse_entry(entry) {
+    if let Some(date) = typed_date(entry, state.selectable) {
         state.cursor = date;
     }
+}
+
+/// The typed date when it parses and may be picked; `None` otherwise, so a
+/// day the filter keeps out reads like a date that does not parse.
+fn typed_date(
+    entry: &DateEntry<NaiveDate>,
+    selectable: Option<DayFilter<'_>>,
+) -> Option<NaiveDate> {
+    parse_entry(entry)
+        .filter(|day| selectable.is_none_or(|filter| filter(*day)))
 }
 
 /// The parse behind the typed entry, yielding `None` while the text is not a
@@ -306,7 +365,7 @@ pub(super) fn month_cells(cursor: NaiveDate) -> Vec<Option<NaiveDate>> {
 #[cfg(test)]
 fn body_lines(
     skin: &Skin,
-    state: &Picker,
+    state: &Picker<'_>,
     allow_clear: bool,
 ) -> Vec<Line<'static>> {
     picker_lines(skin, state, allow_clear, Vec::new(), calendar_width(state))
@@ -314,7 +373,7 @@ fn body_lines(
 
 /// The columns the calendar takes: the grid and, when shown, the week
 /// column.
-fn calendar_width(state: &Picker) -> usize {
+fn calendar_width(state: &Picker<'_>) -> usize {
     INNER_WIDTH + usize::from(state.week_column.extra_width())
 }
 
@@ -323,7 +382,7 @@ fn calendar_width(state: &Picker) -> usize {
 /// in the width, and the hints wrapped to it.
 fn picker_lines(
     skin: &Skin,
-    state: &Picker,
+    state: &Picker<'_>,
     allow_clear: bool,
     note: Vec<Line<'static>>,
     width: usize,
@@ -338,7 +397,13 @@ fn picker_lines(
         weekday_header(palette, gutter.as_ref()),
     ];
     grid.extend(day_grid(state.cursor, gutter.as_ref(), |day| {
-        day_style(palette, day, state.cursor, today)
+        let cell = DayCell {
+            day,
+            cursor: state.cursor,
+            today,
+            is_selectable: state.is_selectable(day),
+        };
+        day_style(palette, &cell)
     }));
 
     let mut lines = note;
@@ -364,7 +429,7 @@ fn indented(line: Line<'static>, pad: usize) -> Line<'static> {
 /// The ISO date centred in `width`, or the entry field drawn in its place.
 fn header_line(
     palette: &Palette,
-    state: &Picker,
+    state: &Picker<'_>,
     width: usize,
 ) -> Line<'static> {
     let Some(entry) = &state.entry else {
@@ -375,7 +440,7 @@ fn header_line(
             style::fg(palette.accent).add_modifier(Modifier::BOLD),
         ));
     };
-    let validity = Validity::of(parse_entry(entry).is_some());
+    let validity = Validity::of(typed_date(entry, state.selectable).is_some());
     entry.header_line(palette, width, validity)
 }
 
@@ -383,7 +448,7 @@ fn header_line(
 /// mode does not change.
 fn hint_lines(
     palette: &Palette,
-    state: &Picker,
+    state: &Picker<'_>,
     allow_clear: bool,
     width: usize,
 ) -> Vec<Line<'static>> {
@@ -518,15 +583,24 @@ pub(super) fn today_cell_style(palette: &Palette) -> Style {
     style::fg(palette.accent)
 }
 
-fn day_style(
-    palette: &Palette,
+/// What decides how one calendar day is drawn.
+struct DayCell {
     day: NaiveDate,
     cursor: NaiveDate,
     today: NaiveDate,
-) -> Style {
-    if day == cursor {
+    /// Whether the day filter lets the day be picked.
+    is_selectable: bool,
+}
+
+/// The style of one calendar day: the cursor, today, a day the filter keeps
+/// out (dimmed and crossed out), the weekend, or a plain day.
+fn day_style(palette: &Palette, cell: &DayCell) -> Style {
+    let day = cell.day;
+    if day == cell.cursor {
         cursor_cell_style(palette)
-    } else if day == today {
+    } else if !cell.is_selectable {
+        style::disabled(palette).add_modifier(Modifier::CROSSED_OUT)
+    } else if day == cell.today {
         today_cell_style(palette)
     } else if is_weekend(day) {
         style::secondary(palette)

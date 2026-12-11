@@ -8,12 +8,13 @@ fn start() -> NaiveDate {
     NaiveDate::from_ymd_opt(2026, 6, 15).expect("a real date")
 }
 
-fn picker() -> Picker {
+fn picker() -> Picker<'static> {
     Picker {
         cursor: start(),
         entry: None,
         week_column: WeekColumn::Shown,
         extra: Vec::new(),
+        selectable: None,
     }
 }
 
@@ -324,3 +325,5 @@ fn first_and_last_of_month_bound_the_visible_month() {
         NaiveDate::from_ymd_opt(2026, 2, 28).unwrap(),
     );
 }
+
+mod selectable;
