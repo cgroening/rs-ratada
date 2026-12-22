@@ -105,8 +105,7 @@ pub(super) fn render_sectioned_picker(
     chrome: &PickerChrome<'_>,
     rect: Rect,
 ) -> usize {
-    let heading_style =
-        style::fg(skin.palette.accent_dim).add_modifier(Modifier::BOLD);
+    let heading_style = heading_style(skin);
     let mut pending = headings.iter().peekable();
     let mut entries: Vec<ListItem> = Vec::new();
     let mut cursor_row = 0;
@@ -138,6 +137,11 @@ pub(super) fn render_sectioned_picker(
         render_picker_list(frame, list, entries, total, cursor_row, skin);
     render_picker_badge(frame, rect, skin, items.len(), chrome.cursor);
     viewport
+}
+
+/// The style of a heading above a picker's items.
+pub(super) fn heading_style(skin: &Skin) -> Style {
+    style::fg(skin.palette.accent_dim).add_modifier(Modifier::BOLD)
 }
 
 /// Draws the frame, the hints, the rows and the position badge; returns the
@@ -224,6 +228,21 @@ pub(super) fn render_picker_list(
         },
     );
     viewport
+}
+
+/// Renders a picker's list like [`render_picker_list`], scrolled to
+/// `view.offset`, which the caller keeps across frames.
+pub(super) fn render_scrolled_picker_list(
+    frame: &mut Frame,
+    area: Rect,
+    entries: Vec<ListItem<'_>>,
+    view: nav::ScrollView,
+    cursor: usize,
+    skin: &Skin,
+) {
+    let mut state = picker_state(cursor).with_offset(view.offset);
+    frame.render_stateful_widget(picker_list(entries, skin), area, &mut state);
+    scroll::render_scrollbar(frame, area, skin, view);
 }
 
 /// The check-mark (or blank) prefix for a multi-select row, or empty for a

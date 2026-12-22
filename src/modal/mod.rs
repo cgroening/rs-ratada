@@ -13,7 +13,8 @@
 //! key shows and hides. [`message_styled_views`] is the same dialog without
 //! a question, for information that needs two views and scrolling; `Enter`
 //! or `Esc` closes it. A choice between a few answers shown side by side
-//! as buttons goes through [`choose`].
+//! as buttons goes through [`choose`], one from a list too long to walk
+//! through [`select_filtered`], which narrows it while the user types.
 //!
 //! Every modal takes a [`crate::theme::Skin`], whose palette drives the colors.
 
@@ -26,6 +27,7 @@ mod number;
 mod picker;
 pub(crate) mod render;
 mod save_changes;
+mod select_filtered;
 mod select_with;
 mod styled;
 mod text_input;
@@ -43,6 +45,9 @@ pub use picker::{
 };
 pub use render::{MAX_HINT_ROWS, hint_block, hint_block_height, hints_width};
 pub use save_changes::{SaveChoice, ask_save};
+pub use select_filtered::{
+    FilterOptions, Heading, HeadingLevel, select_filtered,
+};
 pub use select_with::{SelectItem, SelectOptions, select_with};
 pub use styled::{
     StyledMessage, StyledQuestion, StyledViews, ToggleView, confirm_styled,
