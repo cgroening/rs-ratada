@@ -1,7 +1,7 @@
 //! The filterable single-select: filtering, headings, keys and drawing.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::{Terminal, backend::TestBackend};
+use ratatui::{Terminal, backend::TestBackend, style::Modifier};
 
 use super::*;
 use crate::terminal::{clear_scripted_input, script_keys, scripted_remaining};
@@ -58,7 +58,7 @@ fn drawn(
 ) -> Vec<String> {
     let items = projects();
     let list = GroupedItems::new(&items, headings);
-    let mut state = FilterState::new(&items, &list, 0);
+    let mut state = FilterState::new(&list, &FilterOptions::default());
     state.paste(query, &list);
     let mut terminal =
         Terminal::new(TestBackend::new(WIDTH, height)).expect("a terminal");
@@ -79,10 +79,8 @@ fn draw(
 ) {
     terminal
         .draw(|frame| {
-            let rows = list.row_count() + 1;
-            let rect =
-                picker_area(frame.area(), rows, list.width(), &FILTER_HINTS);
-            render(frame, rect, &skin(), "Pick", list, state);
+            let rect = box_area(frame.area(), list, &state.hidden);
+            render(frame, rect, (&skin(), "Pick"), list, state);
         })
         .expect("the frame draws");
 }
@@ -124,8 +122,8 @@ fn typed(text: &str) -> Vec<KeyCode> {
 
 fn grouped() -> FilterOptions {
     FilterOptions {
-        initial: 0,
         headings: headings(),
+        ..FilterOptions::default()
     }
 }
 
@@ -159,7 +157,7 @@ fn esc_cancels_and_so_does_enter_without_a_match() {
 fn a_flat_list_ranks_the_matches_best_first() {
     let items = lines(&["Tidy the outer rim", "Tour"]);
     let list = GroupedItems::new(&items, &[]);
-    let mut state = FilterState::new(&items, &list, 0);
+    let mut state = FilterState::new(&list, &FilterOptions::default());
     state.paste("tour", &list);
     assert_eq!(state.visible, vec![1, 0]);
     assert_eq!(state.cursor, 0);
@@ -170,7 +168,7 @@ fn groups_keep_their_order_and_the_cursor_goes_to_the_best_match() {
     let items = lines(&["Tidy the outer rim", "Tour"]);
     let headings = [Heading::group(0, "A"), Heading::group(1, "B")];
     let list = GroupedItems::new(&items, &headings);
-    let mut state = FilterState::new(&items, &list, 0);
+    let mut state = FilterState::new(&list, &FilterOptions::default());
     state.paste("tour", &list);
     assert_eq!(state.visible, vec![0, 1]);
     assert_eq!(state.cursor, 1);
@@ -279,7 +277,7 @@ fn headings_at_one_item_leave_the_last_of_a_level() {
 fn the_hints_show_in_full_at_the_narrowest_box() {
     let items = lines(&["a"]);
     let list = GroupedItems::new(&items, &[]);
-    let state = FilterState::new(&items, &list, 0);
+    let state = FilterState::new(&list, &FilterOptions::default());
     let mut terminal =
         Terminal::new(TestBackend::new(WIDTH, HEIGHT)).expect("a terminal");
     draw(&mut terminal, &list, &state);
@@ -288,4 +286,117 @@ fn the_hints_show_in_full_at_the_narrowest_box() {
     for part in ["type filter", "Enter pick", "Esc cancel"] {
         assert!(hints.contains(part), "{hints}");
     }
+}
+
+/// The grouped projects without "Rotor" and "Tour" until `Tab`.
+fn with_hidden() -> FilterOptions {
+    FilterOptions {
+        hidden: HiddenItems {
+            items: vec![2, 4],
+            note: "hidden".to_string(),
+            revealed_note: "shown dimmed".to_string(),
+        },
+        ..grouped()
+    }
+}
+
+/// The box over [`with_hidden`] after `keys`, and the texts drawn dimmed.
+fn drawn_hidden(keys: &[KeyCode]) -> (Vec<String>, String) {
+    let items = projects();
+    let options = with_hidden();
+    let list = GroupedItems::new(&items, &options.headings);
+    let mut state = FilterState::new(&list, &options);
+    for &code in keys {
+        state.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &list);
+    }
+    let mut terminal =
+        Terminal::new(TestBackend::new(WIDTH, HEIGHT)).expect("a terminal");
+    draw(&mut terminal, &list, &state);
+    let cells = &terminal.backend().buffer().content;
+    let dimmed = cells
+        .iter()
+        .filter(|cell| cell.modifier.contains(Modifier::DIM))
+        .map(ratatui::buffer::Cell::symbol)
+        .collect();
+    (screen(&terminal), dimmed)
+}
+
+#[test]
+fn hidden_items_are_left_out_and_counted() {
+    let (rows, _) = drawn_hidden(&[]);
+    assert!(row_of(&rows, "2 hidden").is_some());
+    assert!(row_of(&rows, "Tab show all").is_some());
+    assert!(row_of(&rows, "Rotor").is_none());
+    assert!(row_of(&rows, "Tower check").is_some());
+}
+
+#[test]
+fn tab_shows_the_hidden_items_dimmed_in_their_place_and_hides_them_again() {
+    let (rows, dimmed) = drawn_hidden(&[KeyCode::Tab]);
+    assert!(row_of(&rows, "2 shown dimmed").is_some());
+    assert!(row_of(&rows, "Tab hide").is_some());
+    let rotor = row_of(&rows, "Rotor").expect("shown");
+    assert_eq!(row_of(&rows, "Tower check"), Some(rotor - 1));
+    assert!(
+        dimmed.contains("Rotor") && dimmed.contains("Tour"),
+        "{dimmed}"
+    );
+    assert!(!dimmed.contains("Tower"), "{dimmed}");
+
+    let (again, _) = drawn_hidden(&[KeyCode::Tab, KeyCode::Tab]);
+    assert_eq!(again, drawn_hidden(&[]).0);
+}
+
+#[test]
+fn the_count_follows_the_query() {
+    let (rows, _) = drawn_hidden(&typed("tour"));
+    assert!(row_of(&rows, "1 hidden").is_some());
+    let (rows, _) = drawn_hidden(&typed("training"));
+    assert!(row_of(&rows, "hidden").is_none(), "no hidden one matches");
+}
+
+#[test]
+fn the_box_keeps_its_size_over_tab() {
+    let frame = |rows: &[String]| {
+        let top = row_of(rows, "Pick").expect("the title");
+        let height = rows.iter().filter(|row| !row.trim().is_empty()).count();
+        (top, rows[top].trim().chars().count(), height)
+    };
+    let (closed, _) = drawn_hidden(&[]);
+    let (open, _) = drawn_hidden(&[KeyCode::Tab]);
+    assert_eq!(frame(&closed), frame(&open));
+}
+
+#[test]
+fn the_cursor_stays_on_its_item_over_tab() {
+    // "(none)", Tower check, Archive; Rotor comes in before it
+    let down = [KeyCode::Down, KeyCode::Down];
+    let mut keys = down.to_vec();
+    keys.extend([KeyCode::Tab, KeyCode::Enter]);
+    assert_eq!(run(&with_hidden(), keys), Some(3));
+    // From a hidden item the cursor falls back to the best match
+    let mut keys = vec![KeyCode::Tab];
+    keys.extend(down);
+    keys.extend([KeyCode::Tab, KeyCode::Enter]);
+    assert_eq!(run(&with_hidden(), keys), Some(0));
+}
+
+#[test]
+fn the_list_opens_on_the_initial_item_behind_hidden_ones() {
+    let options = FilterOptions {
+        initial: 5,
+        ..with_hidden()
+    };
+    assert_eq!(run(&options, vec![KeyCode::Enter]), Some(5));
+    let on_hidden = FilterOptions {
+        initial: 2,
+        ..with_hidden()
+    };
+    assert_eq!(run(&on_hidden, vec![KeyCode::Enter]), Some(0));
+}
+
+#[test]
+fn tab_does_nothing_without_hidden_items() {
+    let keys = vec![KeyCode::Down, KeyCode::Tab, KeyCode::Enter];
+    assert_eq!(run(&grouped(), keys), Some(1));
 }

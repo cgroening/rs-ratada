@@ -12,14 +12,13 @@ use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     Frame,
     layout::Rect,
-    style::Modifier,
     text::{Line, Span},
     widgets::{ListItem, Paragraph},
 };
 
 use super::ModalSignal;
 use super::render::{
-    heading_style, picker_area, render_picker_badge, render_picker_hints,
+    picker_area, render_picker_badge, render_picker_hints,
     render_scrolled_picker_list,
 };
 use crate::{
@@ -32,6 +31,10 @@ use crate::{
     theme::Skin,
 };
 
+mod grouped;
+
+use grouped::GroupedItems;
+
 /// The label in front of the live query.
 const FILTER_LABEL: &str = "Filter: ";
 
@@ -39,8 +42,12 @@ const FILTER_LABEL: &str = "Filter: ";
 const FILTER_HINTS: [(&str, &str); 3] =
     [("type", "filter"), ("Enter", "pick"), ("Esc", "cancel")];
 
-/// Columns a row stands in per heading above it.
-const INDENT_WIDTH: usize = 2;
+/// The keys of the modal with hidden items, by whether they are shown.
+const fn hints(is_revealed: bool) -> [(&'static str, &'static str); 4] {
+    let toggle = if is_revealed { "hide" } else { "show all" };
+    let [filter, pick, cancel] = FILTER_HINTS;
+    [filter, ("Tab", toggle), pick, cancel]
+}
 
 /// The level of a [`Heading`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +93,22 @@ impl Heading {
     }
 }
 
+/// Items [`select_filtered`] leaves out until `Tab` shows them, so a host can
+/// apply a filter of its own without items going missing unnoticed.
+///
+/// A line under the query counts those of them that match it, followed by
+/// `note` while they are left out and by `revealed_note` while they are shown.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HiddenItems {
+    /// The indices of the items.
+    pub items: Vec<usize>,
+    /// The text after the count while they are left out ("hidden by a
+    /// filter").
+    pub note: String,
+    /// The text after the count while `Tab` shows them, dimmed.
+    pub revealed_note: String,
+}
+
 /// Opt-in behaviour of [`select_filtered`]; the default is a flat list opened
 /// on its first item.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -97,6 +120,9 @@ pub struct FilterOptions {
     /// index and the position badge count the items alone. A heading without
     /// a shown item is not drawn.
     pub headings: Vec<Heading>,
+    /// Items left out until `Tab` shows them. Without any, `Tab` does nothing
+    /// and there is no line about them.
+    pub hidden: HiddenItems,
 }
 
 /// Lets the user pick one of `items` with a live fuzzy filter; returns its
@@ -110,6 +136,9 @@ pub struct FilterOptions {
 /// Without [`FilterOptions::headings`] the matches are ranked, best first.
 /// With headings the items keep their order under them, a group without a
 /// match disappears, and the cursor goes to the best match.
+///
+/// [`FilterOptions::hidden`] leaves items out, with a line that counts them;
+/// `Tab` shows and hides them, the cursor staying on its item where it can.
 ///
 /// # Errors
 ///
@@ -126,18 +155,14 @@ pub fn select_filtered(
         return Ok(ModalSignal::Cancelled);
     }
     let list = GroupedItems::new(items, &options.headings);
-    let mut state = FilterState::new(items, &list, options.initial);
+    let mut state = FilterState::new(&list, options);
     popup_with_paste(
         tui,
         &mut state,
-        |area, _| {
-            // The query line, then every row, matched or not
-            let rows = list.row_count() + 1;
-            picker_area(area, rows, list.width(), &FILTER_HINTS)
-        },
+        |area, _| box_area(area, &list, &options.hidden),
         |frame, _| render_bg(frame),
         |frame, rect, state: &FilterState| {
-            render(frame, rect, skin, title, &list, state);
+            render(frame, rect, (skin, title), &list, state);
         },
         |state, key| state.handle_key(key, &list),
         |state, text| {
@@ -147,162 +172,25 @@ pub fn select_filtered(
     )
 }
 
-/// The headings above one item, by their index into the headings.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct Place {
-    group: Option<usize>,
-    subgroup: Option<usize>,
+/// The box for every row, matched or not, so it keeps its size: the query
+/// line, the line about the `hidden` items if any, and the rows.
+fn box_area(area: Rect, list: &GroupedItems<'_>, hidden: &HiddenItems) -> Rect {
+    if hidden.items.is_empty() {
+        let rows = list.row_count() + 1;
+        return picker_area(area, rows, list.width(), &FILTER_HINTS);
+    }
+    let count = hidden.items.len();
+    let width = [&hidden.note, &hidden.revealed_note]
+        .map(|note| hidden_line(count, note).width())
+        .into_iter()
+        .fold(list.width(), usize::max);
+    // The wider hints of the two, so the box keeps its size over `Tab`
+    picker_area(area, list.row_count() + 2, width, &hints(false))
 }
 
-impl Place {
-    /// The headings the item stands under.
-    fn depth(self) -> usize {
-        usize::from(self.group.is_some()) + usize::from(self.subgroup.is_some())
-    }
-}
-
-/// The items with the headings each stands under.
-struct GroupedItems<'a> {
-    items: &'a [Line<'static>],
-    headings: Vec<&'a Heading>,
-    places: Vec<Place>,
-}
-
-/// The rows drawn for the shown items.
-struct Rows {
-    lines: Vec<Line<'static>>,
-    /// The row of the cursor's item.
-    cursor: usize,
-    /// The first of the headings directly above it, else its own row.
-    lead: usize,
-}
-
-impl<'a> GroupedItems<'a> {
-    fn new(items: &'a [Line<'static>], headings: &'a [Heading]) -> Self {
-        let mut headings: Vec<&Heading> = headings.iter().collect();
-        headings.sort_by_key(|heading| heading.index);
-        let mut place = Place::default();
-        let mut next = 0;
-        let mut places = Vec::with_capacity(items.len());
-        for index in 0..items.len() {
-            while let Some(heading) =
-                headings.get(next).filter(|found| found.index <= index)
-            {
-                place = match heading.level {
-                    HeadingLevel::Group => Place {
-                        group: Some(next),
-                        subgroup: None,
-                    },
-                    HeadingLevel::Subgroup => Place {
-                        subgroup: Some(next),
-                        ..place
-                    },
-                };
-                next += 1;
-            }
-            places.push(place);
-        }
-        Self {
-            items,
-            headings,
-            places,
-        }
-    }
-
-    fn is_grouped(&self) -> bool {
-        !self.headings.is_empty()
-    }
-
-    /// The rows of the `visible` items under their headings, the cursor on
-    /// the item at `cursor` of them.
-    fn rows(&self, visible: &[usize], cursor: usize, skin: &Skin) -> Rows {
-        let mut rows = Rows {
-            lines: Vec::new(),
-            cursor: 0,
-            lead: 0,
-        };
-        let mut above = Place::default();
-        for (position, &index) in visible.iter().enumerate() {
-            let place = self.places[index];
-            let lead = rows.lines.len();
-            rows.lines.extend(self.new_headings(above, place, skin));
-            if position == cursor {
-                rows.cursor = rows.lines.len();
-                rows.lead = lead;
-            }
-            rows.lines.push(indented(&self.items[index], place.depth()));
-            above = place;
-        }
-        rows
-    }
-
-    /// The heading lines between an item at `above` and the next at `place`.
-    fn new_headings(
-        &self,
-        above: Place,
-        place: Place,
-        skin: &Skin,
-    ) -> Vec<Line<'static>> {
-        let style = heading_style(skin);
-        let mut lines = Vec::new();
-        if let Some(index) = place.group.filter(|_| place.group != above.group)
-        {
-            let text = self.headings[index].text.clone();
-            lines.push(Line::from(Span::styled(text, style)));
-        }
-        let is_new = place.subgroup != above.subgroup;
-        if let Some(index) = place.subgroup.filter(|_| is_new) {
-            let text = self.headings[index].text.clone();
-            let style = style.remove_modifier(Modifier::BOLD);
-            let line = Line::from(Span::styled(text, style));
-            lines.push(indented(&line, place.depth() - 1));
-        }
-        lines
-    }
-
-    /// The rows with every item shown.
-    fn row_count(&self) -> usize {
-        let mut above = Place::default();
-        let mut count = self.items.len();
-        for &place in &self.places {
-            count += usize::from(
-                place.group.is_some() && place.group != above.group,
-            );
-            count += usize::from(
-                place.subgroup.is_some() && place.subgroup != above.subgroup,
-            );
-            above = place;
-        }
-        count
-    }
-
-    /// The widest row in display columns, the query label included.
-    fn width(&self) -> usize {
-        let items =
-            self.items.iter().zip(&self.places).map(|(item, place)| {
-                item.width() + place.depth() * INDENT_WIDTH
-            });
-        // A subgroup's title stands in by at most one level
-        let titles = self.headings.iter().map(|heading| {
-            let indent = match heading.level {
-                HeadingLevel::Group => 0,
-                HeadingLevel::Subgroup => INDENT_WIDTH,
-            };
-            Line::raw(heading.text.as_str()).width() + indent
-        });
-        let widest = items.chain(titles).max().unwrap_or(0);
-        widest.max(FILTER_LABEL.len() + 1)
-    }
-}
-
-/// `line` moved in by `depth` levels.
-fn indented(line: &Line<'static>, depth: usize) -> Line<'static> {
-    let mut line = line.clone();
-    if depth > 0 {
-        line.spans
-            .insert(0, Span::raw(" ".repeat(depth * INDENT_WIDTH)));
-    }
-    line
+/// The line about `count` items that are hidden, or shown on request.
+fn hidden_line(count: usize, note: &str) -> Line<'static> {
+    Line::raw(format!("{count} {note}"))
 }
 
 /// The query, the items it leaves and the cursor among them.
@@ -310,6 +198,14 @@ struct FilterState {
     query: String,
     caret: TextCursor,
     haystacks: Vec<String>,
+    /// Per item: whether it is left out until `is_revealed`.
+    is_hidden: Vec<bool>,
+    /// Whether `Tab` shows the hidden items.
+    is_revealed: bool,
+    /// How many hidden items match the query, shown or not.
+    hidden_matches: usize,
+    /// The texts about them.
+    hidden: HiddenItems,
     fuzzy: Fuzzy,
     /// The shown items, in the order they are drawn.
     visible: Vec<usize>,
@@ -320,15 +216,21 @@ struct FilterState {
 }
 
 impl FilterState {
-    fn new(
-        items: &[Line<'static>],
-        list: &GroupedItems<'_>,
-        initial: usize,
-    ) -> Self {
+    fn new(list: &GroupedItems<'_>, options: &FilterOptions) -> Self {
+        let mut is_hidden = vec![false; list.items.len()];
+        for &index in &options.hidden.items {
+            if let Some(flag) = is_hidden.get_mut(index) {
+                *flag = true;
+            }
+        }
         let mut state = Self {
             query: String::new(),
             caret: TextCursor::at(0),
-            haystacks: items.iter().map(ToString::to_string).collect(),
+            haystacks: list.items.iter().map(ToString::to_string).collect(),
+            is_hidden,
+            is_revealed: false,
+            hidden_matches: 0,
+            hidden: options.hidden.clone(),
             fuzzy: Fuzzy::new(),
             visible: Vec::new(),
             cursor: 0,
@@ -336,10 +238,44 @@ impl FilterState {
             viewport: Cell::new(1),
         };
         state.refilter(list);
-        if initial < items.len() {
-            state.cursor = initial;
-        }
+        state.move_to(options.initial);
         state
+    }
+
+    /// Whether any item is left out until `Tab` shows it.
+    fn has_hidden(&self) -> bool {
+        self.is_hidden.contains(&true)
+    }
+
+    /// Puts the cursor on the item at `index`; leaves it when that is not
+    /// shown.
+    fn move_to(&mut self, index: usize) {
+        let shown = self.visible.iter().position(|&shown| shown == index);
+        self.cursor = shown.unwrap_or(self.cursor);
+    }
+
+    /// Shows the hidden items or leaves them out again. The cursor stays on
+    /// its item, else goes to the best match.
+    fn toggle_hidden(&mut self, list: &GroupedItems<'_>) {
+        let item = self.visible.get(self.cursor).copied();
+        self.is_revealed = !self.is_revealed;
+        self.refilter(list);
+        if let Some(index) = item {
+            self.move_to(index);
+        }
+    }
+
+    /// The line about the hidden items that match the query, blank for none.
+    fn hidden_note(&self) -> Line<'static> {
+        if self.hidden_matches == 0 {
+            return Line::default();
+        }
+        let note = if self.is_revealed {
+            &self.hidden.revealed_note
+        } else {
+            &self.hidden.note
+        };
+        hidden_line(self.hidden_matches, note)
     }
 
     /// Applies one key: list navigation, the pick, or an edit of the query.
@@ -366,6 +302,7 @@ impl FilterState {
                 };
             }
             KeyCode::Esc => return PopupFlow::Cancelled,
+            KeyCode::Tab if self.has_hidden() => self.toggle_hidden(list),
             _ => self.edit(list, |query, caret| {
                 input::apply_edit_key(
                     query,
@@ -405,8 +342,14 @@ impl FilterState {
     /// among groups that keep their order.
     fn refilter(&mut self, list: &GroupedItems<'_>) {
         let mut scored: Vec<(usize, u32)> = Vec::new();
+        self.hidden_matches = 0;
         for (index, haystack) in self.haystacks.iter().enumerate() {
-            if let Some(score) = self.fuzzy.score(haystack, &self.query) {
+            let Some(score) = self.fuzzy.score(haystack, &self.query) else {
+                continue;
+            };
+            let is_hidden = self.is_hidden[index];
+            self.hidden_matches += usize::from(is_hidden);
+            if !is_hidden || self.is_revealed {
                 scored.push((index, score));
             }
         }
@@ -423,28 +366,33 @@ impl FilterState {
     }
 }
 
-/// Draws the box: the query line, the shown rows and the hints.
+/// Draws the box: the query line, the line about hidden items, the shown rows
+/// and the hints.
 fn render(
     frame: &mut Frame,
     rect: Rect,
-    skin: &Skin,
-    title: &str,
+    (skin, title): (&Skin, &str),
     list: &GroupedItems<'_>,
     state: &FilterState,
 ) {
     let inner = overlay::framed(frame, rect, skin, title);
-    let body = render_picker_hints(frame, inner, skin, &FILTER_HINTS);
-    let query_area = Rect {
-        height: body.height.min(1),
+    let hints = hints(state.is_revealed);
+    let mut head = vec![query_line(state, skin, usize::from(inner.width))];
+    let body = if state.has_hidden() {
+        head.push(state.hidden_note().style(style::muted(&skin.palette)));
+        render_picker_hints(frame, inner, skin, &hints)
+    } else {
+        render_picker_hints(frame, inner, skin, &FILTER_HINTS)
+    };
+    let head_rows = u16::try_from(head.len()).unwrap_or(1);
+    let head_area = Rect {
+        height: body.height.min(head_rows),
         ..body
     };
-    frame.render_widget(
-        Paragraph::new(query_line(state, skin, usize::from(body.width))),
-        query_area,
-    );
+    frame.render_widget(Paragraph::new(head), head_area);
     let list_area = Rect {
-        y: body.y + query_area.height,
-        height: body.height - query_area.height,
+        y: body.y + head_area.height,
+        height: body.height - head_area.height,
         ..body
     };
     let viewport = usize::from(list_area.height);
@@ -452,7 +400,7 @@ fn render(
     if state.visible.is_empty() {
         return;
     }
-    let rows = list.rows(&state.visible, state.cursor, skin);
+    let rows = list.rows(state, skin);
     let view = ScrollView {
         total: rows.lines.len(),
         offset: state.offset.get(),

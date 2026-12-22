@@ -46,7 +46,7 @@ pub use picker::{
 pub use render::{MAX_HINT_ROWS, hint_block, hint_block_height, hints_width};
 pub use save_changes::{SaveChoice, ask_save};
 pub use select_filtered::{
-    FilterOptions, Heading, HeadingLevel, select_filtered,
+    FilterOptions, Heading, HeadingLevel, HiddenItems, select_filtered,
 };
 pub use select_with::{SelectItem, SelectOptions, select_with};
 pub use styled::{
